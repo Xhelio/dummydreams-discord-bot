@@ -98,6 +98,8 @@ def view_settings():
         "verification_channel_id": get_setting("verification_channel_id", "") or "",
         "announcement_channel_ids": "\n".join(str(x) for x in get_announcement_channel_ids()),
         "leaderboard_channel_id": get_setting("leaderboard_channel_id", "") or "",
+        "daily_leaderboard_channel_id": get_setting("daily_leaderboard_channel_id", "") or "",
+        "monthly_leaderboard_channel_id": get_setting("monthly_leaderboard_channel_id", "") or "",
         "allowed_channel_ids": "\n".join(str(x) for x in get_json_list_setting("allowed_channel_ids")),
         "allowed_channels_enabled": get_bool_setting("allowed_channels_enabled", False),
         "coin_only_verification_enabled": get_bool_setting("coin_only_verification_enabled", False),
@@ -198,8 +200,19 @@ def view_settings():
                         <small class="field-help">When this ID changes, the old panel message is deleted and a new one is posted.</small>
                     </div>
                     <div>
-                        <label class="field-label">Leaderboard Channel ID</label>
-                        <input type="text" name="leaderboard_channel_id" value="{{ s.leaderboard_channel_id }}" placeholder="Leaderboard message channel" inputmode="numeric">
+                        <label class="field-label">All-Time Leaderboard Channel ID</label>
+                        <input type="text" name="leaderboard_channel_id" value="{{ s.leaderboard_channel_id }}" placeholder="All-time leaderboard message channel" inputmode="numeric">
+                        <small class="field-help">Tip: run <code>/leaderboard</code> in the target channel to set this automatically.</small>
+                    </div>
+                    <div>
+                        <label class="field-label">Daily Leaderboard Channel ID</label>
+                        <input type="text" name="daily_leaderboard_channel_id" value="{{ s.daily_leaderboard_channel_id }}" placeholder="Daily leaderboard message channel" inputmode="numeric">
+                        <small class="field-help">Tip: run <code>/dailyleaderboard</code> in the target channel to set this automatically.</small>
+                    </div>
+                    <div>
+                        <label class="field-label">Monthly Leaderboard Channel ID</label>
+                        <input type="text" name="monthly_leaderboard_channel_id" value="{{ s.monthly_leaderboard_channel_id }}" placeholder="Monthly leaderboard message channel" inputmode="numeric">
+                        <small class="field-help">Tip: run <code>/monthlyleaderboard</code> in the target channel to set this automatically.</small>
                     </div>
                     <div class="full-col">
                         <label class="field-label">Announcement Channel IDs</label>
@@ -577,7 +590,14 @@ def save_settings():
 
     old_verification_channel = get_setting("verification_channel_id", "") or ""
     new_verification_channel = request.form.get("verification_channel_id", "").strip()
-    for key in ("verified_role_id", "admin_role_id", "leaderboard_channel_id", "role_tier_announce_channel_id"):
+    for key in (
+        "verified_role_id",
+        "admin_role_id",
+        "leaderboard_channel_id",
+        "daily_leaderboard_channel_id",
+        "monthly_leaderboard_channel_id",
+        "role_tier_announce_channel_id",
+    ):
         set_setting(key, request.form.get(key, "").strip())
 
     set_setting("verification_channel_id", new_verification_channel)

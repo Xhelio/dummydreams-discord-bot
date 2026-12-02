@@ -4927,6 +4927,26 @@ def get_daily_top_supporters():
     finally:
         conn.close()
 
+
+def get_monthly_top_supporters():
+    """Return the top coin supporters for the current month (WIB).
+
+    Sums the existing per-day rows, so no monthly snapshot table is needed.
+    """
+    wib = pytz.timezone('Asia/Jakarta')
+    month_str = datetime.now(wib).strftime('%Y-%m')
+    conn = get_db_connection()
+    try:
+        res = conn.execute(
+            "SELECT tiktok_user, MAX(display_name) AS display_name, SUM(coins) AS coins "
+            "FROM daily_tiktok_gifts WHERE date LIKE ? "
+            "GROUP BY tiktok_user ORDER BY coins DESC LIMIT 10",
+            (month_str + '%',)
+        )
+        return res.fetchall()
+    finally:
+        conn.close()
+
 def _normalize_discord_id(value) -> str:
     """Normalize Discord snowflake IDs to a digit string (no float/precision loss)."""
     if value is None:
