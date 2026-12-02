@@ -24,6 +24,7 @@ from db import (
     get_discord_id_from_tiktok,
     get_db_connection,
     get_daily_top_supporters,
+    get_monthly_top_supporters,
     save_gift_data,
     save_daily_gift_data,
     get_setting,
@@ -1244,6 +1245,41 @@ async def refresh_live_announcement_previews():
 
 # --- Leaderboard, tier reset, verification panel tasks ---
 
+LEADERBOARD_ALLTIME = "alltime"
+LEADERBOARD_DAILY = "daily"
+LEADERBOARD_MONTHLY = "monthly"
+
+# One entry per leaderboard kind. The admin-only /leaderboard, /dailyleaderboard
+# and /monthlyleaderboard commands store the channel where each message is
+# posted, and the updater loop refreshes every tracked message in place.
+_LEADERBOARD_CONFIG = {
+    LEADERBOARD_ALLTIME: {
+        "label": "All-time",
+        "title": "🏆 All-Time Top Supporters",
+        "value_label": "All-Time Coins",
+        "channel_setting": "leaderboard_channel_id",
+        "message_setting": "leaderboard_message_id",
+        "message_channel_setting": "leaderboard_message_channel_id",
+    },
+    LEADERBOARD_DAILY: {
+        "label": "Daily",
+        "title": "🏆 Today's Coin Ranking",
+        "value_label": "Today's Coins",
+        "channel_setting": "daily_leaderboard_channel_id",
+        "message_setting": "daily_leaderboard_message_id",
+        "message_channel_setting": "daily_leaderboard_message_channel_id",
+    },
+    LEADERBOARD_MONTHLY: {
+        "label": "Monthly",
+        "title": "🏆 Monthly Top Supporters",
+        "value_label": "This Month's Coins",
+        "channel_setting": "monthly_leaderboard_channel_id",
+        "message_setting": "monthly_leaderboard_message_id",
+        "message_channel_setting": "monthly_leaderboard_message_channel_id",
+    },
+}
+
+
 def build_leaderboard_embed(title: str, rows, value_label: str = "Total Coins") -> discord.Embed:
     embed = discord.Embed(
         title=title,
@@ -1264,45 +1300,50 @@ def build_leaderboard_embed(title: str, rows, value_label: str = "Total Coins") 
     return embed
 
 
-async def update_leaderboard_message():
-    if not is_feature_enabled("leaderboard"):
-        return
-    channel_id = str(get_setting("leaderboard_channel_id", "") or "").strip()
-    if not channel_id.isdigit():
-        return
-    channel = bot.get_channel(int(channel_id))
-    if not channel:
-        try:
-            channel = await bot.fetch_channel(int(channel_id))
-        except Exception:
-            return
-
-    def _load_leaderboard_rows():
+def _load_leaderboard_rows(period: str):
+    if period == LEADERBOARD_ALLTIME:
         conn = get_db_connection()
         try:
-            all_time = conn.execute("""
+            return conn.execute("""
                 SELECT tiktok_user, display_name, total_coins
                 FROM tiktok_gifts ORDER BY total_coins DESC LIMIT 10
             """).fetchall()
         finally:
             conn.close()
-        return all_time, get_daily_top_supporters()
+    if period == LEADERBOARD_DAILY:
+        return get_daily_top_supporters()
+    if period == LEADERBOARD_MONTHLY:
+        return get_monthly_top_supporters()
+    raise ValueError(f"Unknown leaderboard period: {period}")
 
-    all_time, daily = await asyncio.to_thread(_load_leaderboard_rows)
 
-    embed = build_leaderboard_embed("🏆 All-Time Top Supporters", all_time)
-    if daily:
-        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
-        daily_lines = []
-        for idx, row in enumerate(daily[:5], start=1):
-            name = row[1] or f"@{row[0]}"
-            daily_lines.append(f"{medals.get(idx, f'`#{idx}`')} **{name}** — `{int(row[2] or 0):,} c`")
-        embed.add_field(name="📅 Today's Top Supporters", value="\n".join(daily_lines), inline=False)
+async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force: bool = False) -> bool:
+    """Post or refresh one leaderboard message. Returns True when posted/updated.
 
-    old_message_id = str(get_setting("leaderboard_message_id", "") or "")
-    old_channel_id = str(get_setting("leaderboard_message_channel_id", "") or "")
+    ``force`` bypasses the leaderboard feature toggle so an admin command can
+    show the message immediately even while periodic updates are disabled.
+    """
+    if not force and not is_feature_enabled("leaderboard"):
+        return False
+    cfg = _LEADERBOARD_CONFIG[period]
+    channel_id = str(get_setting(cfg["channel_setting"], "") or "").strip()
+    if not channel_id.isdigit():
+        return False
+    channel = bot.get_channel(int(channel_id))
+    if not channel:
+        try:
+            channel = await bot.fetch_channel(int(channel_id))
+        except Exception:
+            return False
+
+    rows = await asyncio.to_thread(_load_leaderboard_rows, period)
+    embed = build_leaderboard_embed(cfg["title"], rows, cfg["value_label"])
+
+    old_message_id = str(get_setting(cfg["message_setting"], "") or "")
+    old_channel_id = str(get_setting(cfg["message_channel_setting"], "") or "")
 
     if old_message_id and old_channel_id and old_channel_id != str(channel.id):
+        # Channel moved: remove the old tracked message so no duplicate remains.
         try:
             old_channel = bot.get_channel(int(old_channel_id)) or await bot.fetch_channel(int(old_channel_id))
             old_msg = await old_channel.fetch_message(int(old_message_id))
@@ -1315,7 +1356,7 @@ async def update_leaderboard_message():
         try:
             msg = await channel.fetch_message(int(old_message_id))
             await msg.edit(embed=embed)
-            return
+            return True
         except Exception:
             # Edit/fetch failed (deleted, missing perms, transient error, etc.).
             # Best-effort delete the tracked message so a resend doesn't leave a duplicate.
@@ -1327,17 +1368,19 @@ async def update_leaderboard_message():
             old_message_id = ""
 
     msg = await channel.send(embed=embed)
-    await asyncio.to_thread(set_setting, "leaderboard_message_id", str(msg.id))
-    await asyncio.to_thread(set_setting, "leaderboard_message_channel_id", str(channel.id))
+    await asyncio.to_thread(set_setting, cfg["message_setting"], str(msg.id))
+    await asyncio.to_thread(set_setting, cfg["message_channel_setting"], str(channel.id))
+    return True
 
 
 async def leaderboard_loop():
     await asyncio.sleep(15)
     while True:
-        try:
-            await update_leaderboard_message()
-        except Exception as e:
-            print(f"[Leaderboard] Update failed: {e}")
+        for period in _LEADERBOARD_CONFIG:
+            try:
+                await update_leaderboard_message(period)
+            except Exception as e:
+                print(f"[Leaderboard:{period}] Update failed: {e}")
         await asyncio.sleep(180)
 
 
@@ -3999,6 +4042,9 @@ def build_help_embed(user) -> discord.Embed:
                 "`!set_verified_role` or `/set_verified_role` — set the verified role\n"
                 "`!unclaim` or `/unclaim` — remove a member's linked TikTok account\n"
                 "`!livesessions` or `/livesessions` — recent live sessions (admin only)\n"
+                "`/leaderboard` — set this channel as the all-time leaderboard\n"
+                "`/dailyleaderboard` — set this channel as the daily leaderboard\n"
+                "`/monthlyleaderboard` — set this channel as the monthly leaderboard\n"
                 "`/log` — download recent bot logs for debugging (admin only)"
             ),
             inline=False
@@ -4160,6 +4206,69 @@ async def slash_dailyrank(interaction: discord.Interaction):
         await interaction.followup.send("❌ No coin data recorded for today yet.")
         return
     await interaction.followup.send(embed=build_leaderboard_embed("🏆 Today's Coin Ranking", rows, "Today's Coins"))
+
+
+async def _set_leaderboard_channel(interaction: discord.Interaction, period: str):
+    """Admin helper: point one leaderboard at this channel and post it now."""
+    cfg = _LEADERBOARD_CONFIG[period]
+    await interaction.response.defer(ephemeral=True)
+    if not is_admin_member(interaction.user) or not interaction.guild or not interaction.channel:
+        await interaction.followup.send(
+            "🛡️ This command is restricted to administrators in a server channel.",
+            ephemeral=True,
+        )
+        return
+
+    channel = interaction.channel
+    old_channel_id = str(get_setting(cfg["channel_setting"], "") or "").strip()
+    await asyncio.to_thread(set_setting, cfg["channel_setting"], str(channel.id))
+
+    try:
+        await update_leaderboard_message(period, force=True)
+    except discord.Forbidden:
+        await interaction.followup.send(
+            f"❌ I cannot post the {cfg['label'].lower()} leaderboard in {channel.mention}.\n"
+            "Grant me these permissions in that channel, then run the command again:\n"
+            "• **View Channel**\n• **Send Messages**\n• **Embed Links**\n• **Read Message History**",
+            ephemeral=True,
+        )
+        return
+    except discord.HTTPException as e:
+        await interaction.followup.send(
+            f"❌ Discord rejected the {cfg['label'].lower()} leaderboard in {channel.mention} "
+            f"(`{getattr(e, 'status', '?')}` — {getattr(e, 'text', None) or type(e).__name__}).\n"
+            "Check my channel permissions and try again.",
+            ephemeral=True,
+        )
+        return
+
+    note = ""
+    if old_channel_id and old_channel_id != str(channel.id):
+        note = " The previous message was removed from the old channel."
+    if not is_feature_enabled("leaderboard"):
+        note += (
+            " The **Leaderboard Updater** feature is currently disabled, so this message "
+            "will not refresh until you enable it in the admin panel."
+        )
+    await interaction.followup.send(
+        f"✅ {cfg['label']} leaderboard channel set to {channel.mention}.{note}",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="leaderboard", description="Admin: set this channel as the all-time leaderboard location")
+async def slash_set_leaderboard(interaction: discord.Interaction):
+    await _set_leaderboard_channel(interaction, LEADERBOARD_ALLTIME)
+
+
+@bot.tree.command(name="dailyleaderboard", description="Admin: set this channel as the daily leaderboard location")
+async def slash_set_daily_leaderboard(interaction: discord.Interaction):
+    await _set_leaderboard_channel(interaction, LEADERBOARD_DAILY)
+
+
+@bot.tree.command(name="monthlyleaderboard", description="Admin: set this channel as the monthly leaderboard location")
+async def slash_set_monthly_leaderboard(interaction: discord.Interaction):
+    await _set_leaderboard_channel(interaction, LEADERBOARD_MONTHLY)
 
 
 @bot.tree.command(name="livesessions", description="Admin: show recent live sessions")
