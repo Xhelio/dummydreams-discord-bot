@@ -126,9 +126,11 @@ Important:
 - `libsql-experimental` may need build tools on some images. If the build
   fails, add `cmake`/`build-essential` to the build command or pin a
   version with a prebuilt wheel.
-- Auto-deploy is on: pushing to `staging` updates only the test service;
-  pushing/merging to `main` updates only stable. Develop and validate changes
-  on `staging`, then promote the validated staging commit to `main`.
+- Auto-deploy is off for the test service: pushing to `staging` does not
+  trigger a deploy. The test service is kept stopped between validation
+  runs. To validate changes, trigger a manual deploy from the Render dashboard
+  and stop it again afterwards. Pushing/merging to `main` updates only the
+  stable service.
 
 Health check:
 

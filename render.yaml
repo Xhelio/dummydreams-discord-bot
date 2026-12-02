@@ -68,7 +68,11 @@ services:
     plan: free
     region: singapore
     branch: staging
-    autoDeploy: true
+    # Manual deploys only: the test service is kept stopped between validation
+    # runs so it does not hold a Discord gateway connection or burn free-tier
+    # hours. Trigger a deploy from the Render dashboard when you are ready to
+    # validate, and stop it again afterwards.
+    autoDeploy: false
     buildCommand: pip install --upgrade pip && pip install -r requirements.txt
     startCommand: python scripts/preflight.py && python main.py
     healthCheckPath: /health
