@@ -162,13 +162,28 @@ if __name__ == "__main__":
     sys.modules.setdefault("main", sys.modules[__name__])
 
 
+def get_admin_role_ids() -> list:
+    """Return every configured admin role ID.
+
+    The new setting stores a JSON list in ``admin_role_ids``. Older installs
+    still have a single ``admin_role_id`` value, so fall back to it.
+    """
+    ids = get_int_list_setting("admin_role_ids")
+    if ids:
+        return list(dict.fromkeys(ids))
+    legacy = get_setting("admin_role_id", "") or ""
+    if legacy.strip().isdigit():
+        return [int(legacy.strip())]
+    return []
+
+
 def is_admin_member(member) -> bool:
-    """Admin = configured admin role, or server administrator when no role is set."""
+    """Admin = any configured admin role, or server administrator when no role is set."""
     if member is None:
         return False
-    role_id = get_setting("admin_role_id", "") or ""
-    if role_id.isdigit() and isinstance(member, discord.Member):
-        return any(r.id == int(role_id) for r in member.roles)
+    role_ids = get_admin_role_ids()
+    if role_ids and isinstance(member, discord.Member):
+        return any(r.id in role_ids for r in member.roles)
     perms = getattr(member, "guild_permissions", None)
     return bool(perms and perms.administrator)
 
@@ -467,67 +482,90 @@ class VerificationView(discord.ui.View):
             pass
 
 
-def get_verified_role(guild: discord.Guild) -> discord.Role:
-    """Mengambil object Role verifikasi dari setting, env, roles.json, atau nama role."""
+def get_verified_roles(guild: discord.Guild) -> list:
+    """Mengambil semua object Role verifikasi dari setting, env, roles.json, atau nama role."""
     if not guild:
-        return None
-    # 1. Cek dari bot_settings di database
-    role_id_str = get_setting("verified_role_id")
-    if role_id_str and role_id_str.isdigit():
-        role = guild.get_role(int(role_id_str))
-        if role:
-            return role
+        return []
+
+    roles = []
+    seen = set()
+
+    def add(role):
+        if role is not None and role.id not in seen:
+            seen.add(role.id)
+            roles.append(role)
+
+    # 1. Cek dari bot_settings di database (multi-ID, lalu fallback single ID)
+    for role_id in get_int_list_setting("verified_role_ids"):
+        add(guild.get_role(role_id))
+    if not roles:
+        role_id_str = get_setting("verified_role_id", "") or ""
+        if role_id_str.strip().isdigit():
+            add(guild.get_role(int(role_id_str.strip())))
     # 2. Cek dari environment variable
-    env_id = os.environ.get("VERIFIED_ROLE_ID")
-    if env_id and env_id.isdigit():
-        role = guild.get_role(int(env_id))
-        if role:
-            return role
+    if not roles:
+        env_id = os.environ.get("VERIFIED_ROLE_ID", "") or ""
+        if env_id.strip().isdigit():
+            add(guild.get_role(int(env_id.strip())))
     # 3. Cek dari config/roles.json
-    try:
-        if os.path.exists("config/roles.json"):
-            with open("config/roles.json", "r") as f:
-                data = json.load(f)
-                val = data.get("verified_role_id")
-                if val:
-                    role = guild.get_role(int(val))
-                    if role:
-                        return role
-    except Exception:
-        pass
+    if not roles:
+        try:
+            if os.path.exists("config/roles.json"):
+                with open("config/roles.json", "r") as f:
+                    data = json.load(f)
+                    val = data.get("verified_role_id")
+                    if val:
+                        add(guild.get_role(int(val)))
+        except Exception:
+            pass
     # 4. Cari otomatis berdasarkan nama role standar
-    for r in guild.roles:
-        if r.name.lower() in ["verified", "terverifikasi", "member"]:
-            return r
-    return None
+    if not roles:
+        for r in guild.roles:
+            if r.name.lower() in ["verified", "terverifikasi", "member"]:
+                add(r)
+                break
+    return roles
+
+
+def get_verified_role(guild: discord.Guild) -> discord.Role:
+    """Backwards-compatible single role helper (returns the first configured role)."""
+    roles = get_verified_roles(guild)
+    return roles[0] if roles else None
 
 async def grant_verified_access(member: discord.Member, tiktok_user: str, total_coins: int) -> tuple:
     """Memberikan role verifikasi dan role coin tier yang sesuai kepada member Discord."""
     roles_added_names = []
     problems = []
-    verified_role = get_verified_role(member.guild) if member and member.guild else None
+    verified_roles = get_verified_roles(member.guild) if member and member.guild else []
 
-    if verified_role is None:
+    if not verified_roles:
         problems.append("the verification role is not configured in Bot Settings")
-    elif verified_role in member.roles:
-        pass
     else:
         try:
             me = member.guild.me
             if me is None and bot.user is not None:
                 me = await member.guild.fetch_member(bot.user.id)
-            if me is not None and verified_role >= me.top_role:
-                problems.append(
-                    f"the bot's role ({me.top_role.name}) is below the verification role ({verified_role.name})"
-                )
-            elif me is not None and not me.guild_permissions.manage_roles:
+            if me is not None and not me.guild_permissions.manage_roles:
                 problems.append("the bot does not have Manage Roles permission")
             else:
-                await member.add_roles(
-                    verified_role,
-                    reason=f"Verification: TikTok @{tiktok_user}",
-                )
-                roles_added_names.append(verified_role.name)
+                for verified_role in verified_roles:
+                    if verified_role in member.roles:
+                        continue
+                    if me is not None and verified_role >= me.top_role:
+                        problems.append(
+                            f"the bot's role ({me.top_role.name}) is below the verification role ({verified_role.name})"
+                        )
+                        continue
+                    try:
+                        await member.add_roles(
+                            verified_role,
+                            reason=f"Verification: TikTok @{tiktok_user}",
+                        )
+                        roles_added_names.append(verified_role.name)
+                    except Exception as e:
+                        problems.append(
+                            f"Discord rejected the role assignment for {verified_role.name}: {e}"
+                        )
         except Exception as e:
             problems.append(f"Discord rejected the role assignment: {e}")
 
@@ -643,11 +681,12 @@ async def revoke_verification_roles_for_discord_id(discord_id) -> tuple:
 
         roles_to_remove = []
         try:
-            verified_role = get_verified_role(guild)
+            verified_roles = get_verified_roles(guild)
         except Exception:
-            verified_role = None
-        if verified_role is not None and verified_role in member.roles:
-            roles_to_remove.append(verified_role)
+            verified_roles = []
+        for verified_role in verified_roles:
+            if verified_role in member.roles and verified_role not in roles_to_remove:
+                roles_to_remove.append(verified_role)
         for role in member.roles:
             if role.id in tier_role_ids and role not in roles_to_remove:
                 roles_to_remove.append(role)
@@ -3904,6 +3943,7 @@ async def setup_verification(ctx):
 @commands.check(is_admin)
 async def set_verified_role_cmd(ctx, role: discord.Role):
     """Admin command: set the role granted after successful verification."""
+    await asyncio.to_thread(set_setting, "verified_role_ids", json.dumps([role.id]))
     await asyncio.to_thread(set_setting, "verified_role_id", str(role.id))
     await ctx.send(f"✅ Verified role set to: **{role.name}** (`{role.id}`)")
 
@@ -4513,6 +4553,7 @@ async def slash_set_verified_role(interaction: discord.Interaction, role: discor
     if not is_admin_member(interaction.user):
         await interaction.followup.send("🛡️ This command is restricted to administrators.", ephemeral=True)
         return
+    await asyncio.to_thread(set_setting, "verified_role_ids", json.dumps([role.id]))
     await asyncio.to_thread(set_setting, "verified_role_id", str(role.id))
     await interaction.followup.send(f"✅ Verified role set to: **{role.name}** (`{role.id}`)", ephemeral=True)
 
@@ -4715,7 +4756,9 @@ def _log_startup_snapshot() -> None:
         "leaderboard_enabled",
         "allowed_channels_enabled",
         "admin_role_id",
+        "admin_role_ids",
         "verified_role_id",
+        "verified_role_ids",
         "live_verification_enabled",
         "live_greeting_enabled",
     )

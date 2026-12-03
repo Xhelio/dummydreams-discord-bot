@@ -274,3 +274,50 @@ def test_update_tier_rejects_non_numeric_coins(monkeypatch):
     assert response.status_code == 302
     assert updated == []
     assert "Invalid+minimum+coins" in response.headers["Location"]
+
+
+def _patch_save_settings(monkeypatch):
+    saved = {}
+    monkeypatch.setattr(settings, "set_setting", lambda key, value: saved.__setitem__(key, value))
+    monkeypatch.setattr(settings, "get_setting", lambda key, default="": default)
+    monkeypatch.setattr(settings, "get_bool_setting", lambda key, default=False: default)
+    monkeypatch.setattr(settings, "_verification_refresh_handler", None)
+    monkeypatch.setattr(settings, "_presence_refresh_handler", None)
+    return saved
+
+
+def test_save_settings_stores_multiple_verified_and_admin_role_ids(monkeypatch):
+    saved = _patch_save_settings(monkeypatch)
+
+    response = _client().post(
+        "/admin/settings/save",
+        data={
+            "master_enabled": "1",
+            "verified_role_ids": "111\n222, 333\n111",
+            "admin_role_ids": "444 555",
+        },
+    )
+
+    assert response.status_code == 302
+    assert saved["verified_role_ids"] == "[111, 222, 333]"
+    assert saved["admin_role_ids"] == "[444, 555]"
+    # Legacy single-ID keys stay in sync for older code paths.
+    assert saved["verified_role_id"] == "111"
+    assert saved["admin_role_id"] == "444"
+
+
+def test_save_settings_accepts_legacy_single_role_fields(monkeypatch):
+    saved = _patch_save_settings(monkeypatch)
+
+    response = _client().post(
+        "/admin/settings/save",
+        data={
+            "master_enabled": "1",
+            "verified_role_id": "123",
+            "admin_role_id": "456",
+        },
+    )
+
+    assert response.status_code == 302
+    assert saved["verified_role_ids"] == "[123]"
+    assert saved["admin_role_ids"] == "[456]"
