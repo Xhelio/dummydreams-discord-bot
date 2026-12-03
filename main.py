@@ -29,6 +29,7 @@ from db import (
     save_daily_gift_data,
     get_setting,
     set_setting,
+    queue_setting,
     get_active_live_announcement,
     get_all_active_live_announcements,
     save_active_live_announcement,
@@ -1280,11 +1281,15 @@ _LEADERBOARD_CONFIG = {
 }
 
 
-def build_leaderboard_embed(title: str, rows, value_label: str = "Total Coins") -> discord.Embed:
+def build_leaderboard_embed(title: str, rows, value_label: str = "Total Coins", marker: str = "") -> discord.Embed:
     embed = discord.Embed(
         title=title,
         color=discord.Color.gold(),
     )
+    footer = f"Dummy Dream Bot • {value_label} • updated automatically"
+    if marker:
+        footer += f" • {marker}"
+    embed.set_footer(text=footer)
     if not rows:
         embed.description = "No coin data recorded yet."
         return embed
@@ -1296,7 +1301,6 @@ def build_leaderboard_embed(title: str, rows, value_label: str = "Total Coins") 
         prefix = medals.get(idx, f"`#{idx}`")
         lines.append(f"{prefix} **{name}** — `{int(coins or 0):,} c`")
     embed.description = "\n".join(lines)
-    embed.set_footer(text=f"Dummy Dream Bot • {value_label} • updated automatically")
     return embed
 
 
@@ -1317,60 +1321,178 @@ def _load_leaderboard_rows(period: str):
     raise ValueError(f"Unknown leaderboard period: {period}")
 
 
+_LEADERBOARD_UPDATE_LOCK = asyncio.Lock()
+_LEADERBOARD_MARKER_PREFIX = "board:"
+
+
+def _leaderboard_marker(period: str) -> str:
+    return f"{_LEADERBOARD_MARKER_PREFIX}{period}"
+
+
+async def _persist_leaderboard_setting(key: str, value: str) -> bool:
+    """Persist a leaderboard setting without blocking the event loop.
+
+    ``queue_setting`` publishes the value to the cache immediately and writes
+    in the background. If the queue is full, fall back to a thread write so a
+    freshly sent message id is never silently dropped.
+    """
+    if queue_setting(key, value):
+        return True
+    try:
+        await asyncio.to_thread(set_setting, key, value)
+        return True
+    except Exception as e:
+        log.warning("[Leaderboard] Could not persist %s: %s", key, e)
+        return False
+
+
+async def _resolve_leaderboard_channel(channel_id: str):
+    channel = bot.get_channel(int(channel_id))
+    if channel:
+        return channel
+    try:
+        return await bot.fetch_channel(int(channel_id))
+    except Exception:
+        return None
+
+
+async def _find_tracked_leaderboard_message(channel, period: str):
+    """Find an existing auto-updated leaderboard message when its id was lost.
+
+    The footer marker makes this safe: manual command replies and unrelated bot
+    messages do not carry it, so they are never adopted as the tracked message.
+    """
+    marker = _leaderboard_marker(period)
+    found = None
+    try:
+        async for candidate in channel.history(limit=100):
+            if not candidate.author or candidate.author.id != bot.user.id:
+                continue
+            if not candidate.embeds:
+                continue
+            footer = candidate.embeds[0].footer
+            if not footer or marker not in (footer.text or ""):
+                continue
+            if found is None:
+                # Newest matching message becomes the single tracked message.
+                found = candidate
+            else:
+                # Best-effort cleanup of older duplicates left by an earlier
+                # resend. Only bot-authored messages with this board's marker
+                # are touched.
+                try:
+                    await candidate.delete()
+                except Exception:
+                    pass
+    except Exception as e:
+        log.debug("[Leaderboard:%s] Could not scan channel history: %s", period, e)
+    return found
+
+
 async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force: bool = False) -> bool:
-    """Post or refresh one leaderboard message. Returns True when posted/updated.
+    """Refresh one leaderboard message. Returns True when posted or edited.
+
+    The tracked message is always edited in place. A new message is only sent
+    when no leaderboard message exists yet (first setup or an explicit channel
+    move). Transient Discord errors never trigger a resend; the next cycle
+    retries the edit instead.
 
     ``force`` bypasses the leaderboard feature toggle so an admin command can
     show the message immediately even while periodic updates are disabled.
     """
     if not force and not is_feature_enabled("leaderboard"):
         return False
-    cfg = _LEADERBOARD_CONFIG[period]
-    channel_id = str(get_setting(cfg["channel_setting"], "") or "").strip()
-    if not channel_id.isdigit():
-        return False
-    channel = bot.get_channel(int(channel_id))
-    if not channel:
-        try:
-            channel = await bot.fetch_channel(int(channel_id))
-        except Exception:
+
+    # Serialize loop updates and admin commands so two refreshes can never both
+    # decide to send a new message.
+    async with _LEADERBOARD_UPDATE_LOCK:
+        cfg = _LEADERBOARD_CONFIG[period]
+        channel_id = str(get_setting(cfg["channel_setting"], "") or "").strip()
+        if not channel_id.isdigit():
+            return False
+        channel = await _resolve_leaderboard_channel(channel_id)
+        if channel is None:
             return False
 
-    rows = await asyncio.to_thread(_load_leaderboard_rows, period)
-    embed = build_leaderboard_embed(cfg["title"], rows, cfg["value_label"])
+        rows = await asyncio.to_thread(_load_leaderboard_rows, period)
+        embed = build_leaderboard_embed(
+            cfg["title"], rows, cfg["value_label"], marker=_leaderboard_marker(period)
+        )
 
-    old_message_id = str(get_setting(cfg["message_setting"], "") or "")
-    old_channel_id = str(get_setting(cfg["message_channel_setting"], "") or "")
+        message_id = str(get_setting(cfg["message_setting"], "") or "").strip()
+        tracked_channel_id = str(get_setting(cfg["message_channel_setting"], "") or "").strip()
 
-    if old_message_id and old_channel_id and old_channel_id != str(channel.id):
-        # Channel moved: remove the old tracked message so no duplicate remains.
-        try:
-            old_channel = bot.get_channel(int(old_channel_id)) or await bot.fetch_channel(int(old_channel_id))
-            old_msg = await old_channel.fetch_message(int(old_message_id))
-            await old_msg.delete()
-        except Exception:
-            pass
-        old_message_id = ""
-
-    if old_message_id and old_channel_id == str(channel.id):
-        try:
-            msg = await channel.fetch_message(int(old_message_id))
-            await msg.edit(embed=embed)
-            return True
-        except Exception:
-            # Edit/fetch failed (deleted, missing perms, transient error, etc.).
-            # Best-effort delete the tracked message so a resend doesn't leave a duplicate.
+        if message_id and tracked_channel_id and tracked_channel_id != str(channel.id):
+            # Explicit relocation (admin changed the channel): delete the old
+            # message, then post once in the new channel. This is the only case
+            # where the updater intentionally sends another message.
             try:
-                stale = await channel.fetch_message(int(old_message_id))
-                await stale.delete()
-            except Exception:
+                old_channel = await _resolve_leaderboard_channel(tracked_channel_id)
+                if old_channel is not None:
+                    old_msg = await old_channel.fetch_message(int(message_id))
+                    await old_msg.delete()
+            except discord.NotFound:
                 pass
-            old_message_id = ""
+            except Exception as e:
+                log.warning(
+                    "[Leaderboard:%s] Cannot delete old message %s in channel %s: %s",
+                    period, message_id, tracked_channel_id, e,
+                )
+            message_id = ""
+            await _persist_leaderboard_setting(cfg["message_setting"], "")
+            await _persist_leaderboard_setting(cfg["message_channel_setting"], "")
 
-    msg = await channel.send(embed=embed)
-    await asyncio.to_thread(set_setting, cfg["message_setting"], str(msg.id))
-    await asyncio.to_thread(set_setting, cfg["message_channel_setting"], str(channel.id))
-    return True
+        if message_id and (not tracked_channel_id or tracked_channel_id == str(channel.id)):
+            try:
+                tracked_msg = await channel.fetch_message(int(message_id))
+            except discord.NotFound:
+                # The tracked message no longer exists, so replacing it cannot
+                # create a duplicate.
+                message_id = ""
+            except Exception as e:
+                # Missing permissions, rate limit, network, 5xx... Keep the id
+                # and retry next cycle instead of posting a duplicate.
+                log.warning(
+                    "[Leaderboard:%s] Cannot fetch tracked message %s; retrying later: %s",
+                    period, message_id, e,
+                )
+                return False
+            else:
+                try:
+                    await tracked_msg.edit(embed=embed)
+                    await _persist_leaderboard_setting(cfg["message_channel_setting"], str(channel.id))
+                    return True
+                except discord.NotFound:
+                    message_id = ""
+                except Exception as e:
+                    log.warning(
+                        "[Leaderboard:%s] Cannot edit tracked message %s; retrying later: %s",
+                        period, message_id, e,
+                    )
+                    return False
+
+        if not message_id:
+            # No tracked id (first setup, channel move, or deleted message).
+            # Recover an existing auto-updated message before sending a new one
+            # so a lost id never leaves a duplicate behind.
+            existing = await _find_tracked_leaderboard_message(channel, period)
+            if existing is not None:
+                try:
+                    await existing.edit(embed=embed)
+                    await _persist_leaderboard_setting(cfg["message_setting"], str(existing.id))
+                    await _persist_leaderboard_setting(cfg["message_channel_setting"], str(channel.id))
+                    return True
+                except Exception as e:
+                    log.warning(
+                        "[Leaderboard:%s] Cannot edit recovered message %s; retrying later: %s",
+                        period, existing.id, e,
+                    )
+                    return False
+
+        msg = await channel.send(embed=embed)
+        await _persist_leaderboard_setting(cfg["message_setting"], str(msg.id))
+        await _persist_leaderboard_setting(cfg["message_channel_setting"], str(channel.id))
+        return True
 
 
 async def leaderboard_loop():
@@ -4221,7 +4343,9 @@ async def _set_leaderboard_channel(interaction: discord.Interaction, period: str
 
     channel = interaction.channel
     old_channel_id = str(get_setting(cfg["channel_setting"], "") or "").strip()
-    await asyncio.to_thread(set_setting, cfg["channel_setting"], str(channel.id))
+    # Publish the new channel immediately (optimistic cache) so the refresh
+    # below targets it without waiting for the Turso write to finish.
+    await _persist_leaderboard_setting(cfg["channel_setting"], str(channel.id))
 
     try:
         await update_leaderboard_message(period, force=True)
