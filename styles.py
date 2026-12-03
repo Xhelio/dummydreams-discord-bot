@@ -143,6 +143,20 @@ textarea { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px soli
 .toolbar > * { flex: 0 0 auto; }
 .empty-state { color: #64748b; font-style: italic; padding: 20px; text-align: center; }
 .sticky-actions { position: sticky; bottom: 12px; z-index: 15; }
+.sticky-save-bar { position: sticky; bottom: 12px; z-index: 15; display: flex; align-items: center; gap: 12px; padding: 10px 12px; background: rgba(11,18,32,0.94); border: 1px solid #334155; border-radius: 12px; backdrop-filter: blur(8px); box-shadow: 0 8px 24px rgba(0,0,0,0.4); }
+.sticky-save-bar .btn-save { width: auto; flex: 1 1 auto; margin: 0; }
+.sticky-save-bar .btn-save:disabled { opacity: 0.6; cursor: not-allowed; transform: none; }
+.save-state { display: inline-flex; align-items: center; gap: 8px; font-size: 0.8rem; color: #94a3b8; white-space: nowrap; }
+.save-state-dot { width: 9px; height: 9px; border-radius: 50%; background: #10b981; flex: 0 0 auto; }
+.sticky-save-bar.is-dirty { border-color: #b45309; }
+.sticky-save-bar.is-dirty .save-state { color: #fbbf24; }
+.sticky-save-bar.is-dirty .save-state-dot { background: #f59e0b; }
+.sticky-save-bar.is-dirty .btn-save { box-shadow: 0 0 0 1px #f59e0b inset; }
+@media (max-width: 760px) {
+  .sticky-save-bar { bottom: 8px; flex-wrap: wrap; gap: 8px; }
+  .sticky-save-bar .save-state { width: 100%; }
+  .sticky-save-bar .btn-save { width: 100%; flex: 1 1 100%; }
+}
 
 /* Responsive */
 @media (max-width: 760px) {

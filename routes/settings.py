@@ -161,7 +161,7 @@ def view_settings():
 
         {# Flash messages are rendered by NAV_HTML from ?msg= to avoid duplicates. #}
 
-        <form action="/admin/settings/save" method="POST">
+        <form id="bot-settings-form" action="/admin/settings/save" method="POST">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="card">
                 <h2>🎛️ Feature Controls</h2>
@@ -342,7 +342,13 @@ def view_settings():
                 </div>
             </div>
 
-            <button type="submit" class="btn-save">💾 Save All Settings</button>
+            <div class="sticky-save-bar" id="settings-save-bar">
+                <span class="save-state" role="status" aria-live="polite">
+                    <span class="save-state-dot"></span>
+                    <span id="settings-save-state-text">All changes saved</span>
+                </span>
+                <button type="submit" class="btn-save" id="settings-save-btn" disabled>💾 Save All Settings</button>
+            </div>
         </form>
 
         <div class="card">
@@ -545,6 +551,58 @@ def view_settings():
                         storeStates();
                     }
                     applyMaster();
+                });
+            })();
+        </script>
+        <script>
+            (function () {
+                const form = document.getElementById('bot-settings-form');
+                const bar = document.getElementById('settings-save-bar');
+                const btn = document.getElementById('settings-save-btn');
+                const stateText = document.getElementById('settings-save-state-text');
+                if (!form || !bar || !btn || !stateText) return;
+
+                function snapshot() {
+                    const entries = [];
+                    new FormData(form).forEach(function (value, key) {
+                        entries.push(key + '=' + String(value));
+                    });
+                    entries.sort();
+                    return entries.join('&');
+                }
+
+                const initial = snapshot();
+                let dirty = false;
+                let submitting = false;
+
+                function setDirty(next) {
+                    dirty = next;
+                    bar.classList.toggle('is-dirty', dirty);
+                    stateText.textContent = dirty ? 'Unsaved changes' : 'All changes saved';
+                    btn.disabled = !dirty || submitting;
+                }
+
+                function refresh() {
+                    if (submitting) return;
+                    setDirty(snapshot() !== initial);
+                }
+
+                form.addEventListener('input', refresh);
+                form.addEventListener('change', refresh);
+
+                form.addEventListener('submit', function () {
+                    submitting = true;
+                    dirty = false;
+                    bar.classList.remove('is-dirty');
+                    stateText.textContent = 'Saving…';
+                    btn.disabled = true;
+                    btn.textContent = '⏳ Saving…';
+                });
+
+                window.addEventListener('beforeunload', function (event) {
+                    if (!dirty || submitting) return;
+                    event.preventDefault();
+                    event.returnValue = '';
                 });
             })();
         </script>

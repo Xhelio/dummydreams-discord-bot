@@ -321,3 +321,41 @@ def test_save_settings_accepts_legacy_single_role_fields(monkeypatch):
     assert response.status_code == 302
     assert saved["verified_role_ids"] == "[123]"
     assert saved["admin_role_ids"] == "[456]"
+
+
+def test_settings_page_has_sticky_save_bar_and_dirty_state(monkeypatch):
+    monkeypatch.setattr(settings, "get_bool_setting", lambda key, default=False: default)
+    monkeypatch.setattr(settings, "get_setting", lambda key, default="": default)
+    monkeypatch.setattr(settings, "get_int_list_setting", lambda key: [])
+    monkeypatch.setattr(settings, "get_announcement_channel_ids", lambda: [])
+    monkeypatch.setattr(settings, "get_json_list_setting", lambda key: [])
+    monkeypatch.setattr(settings, "get_all_hosts", lambda: [])
+    monkeypatch.setattr(settings, "get_host_aliases", lambda: [])
+    monkeypatch.setattr(settings, "get_role_tiers", lambda group=None: [])
+    monkeypatch.setattr(
+        settings,
+        "get_tier_settings",
+        lambda: {
+            "mode": "replace",
+            "enabled": True,
+            "permanent_enabled": False,
+            "reset_enabled": False,
+            "announce": False,
+            "reset_interval": 4,
+            "reset_unit": "weeks",
+            "announce_channel_id": "",
+            "last_reset": "-",
+        },
+    )
+
+    app = Flask(__name__)
+    app.register_blueprint(settings.settings_bp)
+    app.config.update(TESTING=True)
+    app.jinja_env.globals["csrf_token"] = lambda: "test-token"
+
+    body = app.test_client().get("/admin/settings").get_data(as_text=True)
+
+    assert 'id="bot-settings-form"' in body
+    assert 'id="settings-save-bar"' in body
+    assert 'id="settings-save-btn"' in body
+    assert "Unsaved changes" in body
