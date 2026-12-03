@@ -20,6 +20,7 @@ from db import (
     get_active_hosts,
     get_setting,
     set_setting,
+    get_json_list_setting,
     get_recent_gift_activities,
     get_channel_display_name,
     sync_valid_hosts,
@@ -3208,20 +3209,20 @@ def check_discord_verification(discord_id, use_api: bool = True) -> dict:
     info["discord_handle"] = str(member)
     info["guild_name"] = getattr(guild, "name", "") or ""
 
-    role = None
+    roles = []
     try:
         import main as bot_module
-        role = bot_module.get_verified_role(guild)
+        roles = bot_module.get_verified_roles(guild)
     except Exception as e:
         info["error"] = f"Failed membaca role verifikasi: {e}"
         return info
 
-    if role is None:
+    if not roles:
         info["error"] = "Role verifikasi belum diatur di Bot Settings."
         return info
 
-    info["role_name"] = getattr(role, "name", "") or ""
-    info["has_role"] = bool(role in member.roles)
+    info["role_name"] = ", ".join(getattr(r, "name", "") or str(r.id) for r in roles)
+    info["has_role"] = any(role in member.roles for role in roles)
 
     # Cache Discord bisa basi setelah role diubah manual. Kalau hasil cache
     # mengatakan belum punya role, cek sekali lagi langsung ke Discord agar
@@ -3239,15 +3240,17 @@ def check_discord_verification(discord_id, use_api: bool = True) -> dict:
                     info["discord_name"] = getattr(member, "display_name", None) or getattr(member, "name", "") or ""
                     info["discord_handle"] = str(member)
                     info["guild_name"] = getattr(guild, "name", "") or ""
-                    fresh_role = None
+                    fresh_roles = []
                     try:
-                        fresh_role = bot_module.get_verified_role(guild)
+                        fresh_roles = bot_module.get_verified_roles(guild)
                     except Exception:
-                        fresh_role = None
-                    if fresh_role is not None:
-                        role = fresh_role
-                        info["role_name"] = getattr(role, "name", "") or ""
-                    info["has_role"] = bool(role in member.roles)
+                        fresh_roles = []
+                    if fresh_roles:
+                        roles = fresh_roles
+                        info["role_name"] = ", ".join(
+                            getattr(r, "name", "") or str(r.id) for r in roles
+                        )
+                    info["has_role"] = any(role in member.roles for role in roles)
             except Exception as e:
                 # Jangan gagalkan seluruh pengecekan hanya karena fetch ulang
                 # timeout; hasil cache tetap dipakai.
@@ -3286,18 +3289,19 @@ async def _grant_role_async(bot, discord_id: int) -> dict:
 
     try:
         import main as bot_module
-        role = bot_module.get_verified_role(guild)
+        roles = bot_module.get_verified_roles(guild)
     except Exception as e:
         result["error"] = f"Failed membaca role verifikasi: {e}"
         return result
 
-    if role is None:
+    if not roles:
         result["error"] = "Role verifikasi belum diatur di Bot Settings."
         return result
 
-    result["role_name"] = getattr(role, "name", "") or ""
+    result["role_name"] = ", ".join(getattr(r, "name", "") or str(r.id) for r in roles)
 
-    if role in member.roles:
+    missing_roles = [role for role in roles if role not in member.roles]
+    if not missing_roles:
         result["status"] = "already"
         return result
 
@@ -3309,9 +3313,11 @@ async def _grant_role_async(bot, discord_id: int) -> dict:
             result["error"] = f"No bisa memeriksa role bot di server: {e}"
             return result
 
-    if role >= me.top_role:
+    blocked = [role for role in missing_roles if role >= me.top_role]
+    if blocked:
         result["error"] = (
-            f"Role bot ({me.top_role.name}) tidak lebih tinggi dari role verifikasi ({role.name}). "
+            f"Role bot ({me.top_role.name}) tidak lebih tinggi dari role verifikasi "
+            f"({', '.join(role.name for role in blocked)}). "
             "Naikkan posisi role bot di Server Settings > Roles."
         )
         return result
@@ -3322,7 +3328,7 @@ async def _grant_role_async(bot, discord_id: int) -> dict:
         return result
 
     try:
-        await member.add_roles(role, reason="Verification panel: grant verified role")
+        await member.add_roles(*missing_roles, reason="Verification panel: grant verified role")
     except Exception as e:
         result["error"] = f"Discord menolak pemberian role: {e}"
         return result
@@ -3469,7 +3475,12 @@ def view_verifications():
                     save_verification_status(u[0], **info)
         statuses = get_all_verification_status()
 
-    verified_role_id = get_setting("verified_role_id", "")
+    verified_role_ids = get_json_list_setting("verified_role_ids")
+    if not verified_role_ids:
+        legacy_verified_role = (get_setting("verified_role_id", "") or "").strip()
+        if legacy_verified_role:
+            verified_role_ids = [legacy_verified_role]
+    verified_role_id = ", ".join(str(x) for x in verified_role_ids) if verified_role_ids else ""
     verification_channel_id = get_setting("verification_channel_id", "")
 
     html = """
@@ -3507,7 +3518,7 @@ def view_verifications():
             <div class="table-scroll">
             <table>
                 <tr><th>Setting</th><th>Value</th></tr>
-                <tr><td>Verified Role ID</td><td><code>{{ verified_role_id or '-' }}</code></td></tr>
+                <tr><td>Verified Role IDs</td><td><code>{{ verified_role_id or '-' }}</code></td></tr>
                 <tr><td>Verification Channel ID</td><td><code>{{ verification_channel_id or '-' }}</code></td></tr>
             </table>
             </div>

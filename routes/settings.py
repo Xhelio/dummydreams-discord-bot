@@ -16,6 +16,7 @@ from db import (
     set_setting,
     get_bool_setting,
     get_json_list_setting,
+    get_int_list_setting,
     get_announcement_channel_ids,
     get_all_hosts,
     get_host_aliases,
@@ -66,6 +67,16 @@ def _parse_id_list(raw: str) -> list:
     return list(dict.fromkeys(values))
 
 
+def _id_list_text(key: str, legacy_key: str) -> str:
+    """Render a multi-ID setting as one ID per line, falling back to the old single value."""
+    values = get_int_list_setting(key)
+    if not values:
+        legacy = (get_setting(legacy_key, "") or "").strip()
+        if legacy.isdigit():
+            values = [int(legacy)]
+    return "\n".join(str(x) for x in values)
+
+
 def _checkbox(name: str) -> str:
     return "1" if request.form.get(name) else "0"
 
@@ -93,8 +104,8 @@ def view_settings():
     ]
 
     setting_values = {
-        "verified_role_id": get_setting("verified_role_id", "") or "",
-        "admin_role_id": get_setting("admin_role_id", "") or "",
+        "verified_role_ids": _id_list_text("verified_role_ids", "verified_role_id"),
+        "admin_role_ids": _id_list_text("admin_role_ids", "admin_role_id"),
         "verification_channel_id": get_setting("verification_channel_id", "") or "",
         "announcement_channel_ids": "\n".join(str(x) for x in get_announcement_channel_ids()),
         "leaderboard_channel_id": get_setting("leaderboard_channel_id", "") or "",
@@ -187,12 +198,14 @@ def view_settings():
                 <h2>🆔 Discord Channels &amp; Roles</h2>
                 <div class="form-grid two-col">
                     <div>
-                        <label class="field-label">Verified Role ID</label>
-                        <input type="text" name="verified_role_id" value="{{ s.verified_role_id }}" placeholder="Role granted after verification" inputmode="numeric">
+                        <label class="field-label">Verified Role IDs</label>
+                        <textarea name="verified_role_ids" rows="2" placeholder="One role ID per line">{{ s.verified_role_ids }}</textarea>
+                        <small class="field-help">One role ID per line. Every role listed is granted after verification.</small>
                     </div>
                     <div>
-                        <label class="field-label">Admin Role ID</label>
-                        <input type="text" name="admin_role_id" value="{{ s.admin_role_id }}" placeholder="Only this role can use admin commands" inputmode="numeric">
+                        <label class="field-label">Admin Role IDs</label>
+                        <textarea name="admin_role_ids" rows="2" placeholder="One role ID per line">{{ s.admin_role_ids }}</textarea>
+                        <small class="field-help">One role ID per line. Members with any of these roles can use admin commands.</small>
                     </div>
                     <div>
                         <label class="field-label">Verification Channel ID</label>
@@ -591,14 +604,28 @@ def save_settings():
     old_verification_channel = get_setting("verification_channel_id", "") or ""
     new_verification_channel = request.form.get("verification_channel_id", "").strip()
     for key in (
-        "verified_role_id",
-        "admin_role_id",
         "leaderboard_channel_id",
         "daily_leaderboard_channel_id",
         "monthly_leaderboard_channel_id",
         "role_tier_announce_channel_id",
     ):
         set_setting(key, request.form.get(key, "").strip())
+
+    # Accept the old single-ID field too, in case a cached page is submitted.
+    verified_raw = request.form.get("verified_role_ids")
+    if verified_raw is None:
+        verified_raw = request.form.get("verified_role_id", "")
+    admin_raw = request.form.get("admin_role_ids")
+    if admin_raw is None:
+        admin_raw = request.form.get("admin_role_id", "")
+    verified_role_ids = _parse_id_list(verified_raw)
+    admin_role_ids = _parse_id_list(admin_raw)
+    set_setting("verified_role_ids", json.dumps(verified_role_ids))
+    set_setting("admin_role_ids", json.dumps(admin_role_ids))
+    # Keep the legacy single-ID keys in sync so older code paths and rollbacks
+    # still see the first configured role.
+    set_setting("verified_role_id", str(verified_role_ids[0]) if verified_role_ids else "")
+    set_setting("admin_role_id", str(admin_role_ids[0]) if admin_role_ids else "")
 
     set_setting("verification_channel_id", new_verification_channel)
     set_setting("allowed_channels_enabled", _checkbox("allowed_channels_enabled"))
