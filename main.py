@@ -1329,8 +1329,8 @@ def _leaderboard_marker(period: str) -> str:
     return f"{_LEADERBOARD_MARKER_PREFIX}{period}"
 
 
-async def _persist_leaderboard_setting(key: str, value: str) -> bool:
-    """Persist a leaderboard setting without blocking the event loop.
+async def _persist_bot_setting(key: str, value: str) -> bool:
+    """Persist a bot setting without blocking the event loop.
 
     ``queue_setting`` publishes the value to the cache immediately and writes
     in the background. If the queue is full, fall back to a thread write so a
@@ -1342,7 +1342,7 @@ async def _persist_leaderboard_setting(key: str, value: str) -> bool:
         await asyncio.to_thread(set_setting, key, value)
         return True
     except Exception as e:
-        log.warning("[Leaderboard] Could not persist %s: %s", key, e)
+        log.warning("[Settings] Could not persist %s: %s", key, e)
         return False
 
 
@@ -1439,8 +1439,8 @@ async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force
                     period, message_id, tracked_channel_id, e,
                 )
             message_id = ""
-            await _persist_leaderboard_setting(cfg["message_setting"], "")
-            await _persist_leaderboard_setting(cfg["message_channel_setting"], "")
+            await _persist_bot_setting(cfg["message_setting"], "")
+            await _persist_bot_setting(cfg["message_channel_setting"], "")
 
         if message_id and (not tracked_channel_id or tracked_channel_id == str(channel.id)):
             try:
@@ -1460,7 +1460,7 @@ async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force
             else:
                 try:
                     await tracked_msg.edit(embed=embed)
-                    await _persist_leaderboard_setting(cfg["message_channel_setting"], str(channel.id))
+                    await _persist_bot_setting(cfg["message_channel_setting"], str(channel.id))
                     return True
                 except discord.NotFound:
                     message_id = ""
@@ -1479,8 +1479,8 @@ async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force
             if existing is not None:
                 try:
                     await existing.edit(embed=embed)
-                    await _persist_leaderboard_setting(cfg["message_setting"], str(existing.id))
-                    await _persist_leaderboard_setting(cfg["message_channel_setting"], str(channel.id))
+                    await _persist_bot_setting(cfg["message_setting"], str(existing.id))
+                    await _persist_bot_setting(cfg["message_channel_setting"], str(channel.id))
                     return True
                 except Exception as e:
                     log.warning(
@@ -1490,8 +1490,8 @@ async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force
                     return False
 
         msg = await channel.send(embed=embed)
-        await _persist_leaderboard_setting(cfg["message_setting"], str(msg.id))
-        await _persist_leaderboard_setting(cfg["message_channel_setting"], str(channel.id))
+        await _persist_bot_setting(cfg["message_setting"], str(msg.id))
+        await _persist_bot_setting(cfg["message_channel_setting"], str(channel.id))
         return True
 
 
@@ -1579,6 +1579,49 @@ def build_verification_panel_embed() -> discord.Embed:
     return embed
 
 
+SERVER_RULES = (
+    "**1. Be respectful.** Treat everyone with kindness. Harassment, hate speech, discrimination, bullying, or personal attacks are not allowed.",
+    "**2. Keep it appropriate.** No NSFW, explicit, or disturbing content. Keep discussions and media suitable for the community.",
+    "**3. No spam or self-promotion.** Avoid flooding chats, excessive mentions, repeated messages, or unsolicited advertising/links without permission.",
+    "**4. Use the right channels.** Post content in the appropriate channels and follow any pinned guidelines or channel topics.",
+    "**5. No cheating, scams, or malicious activity.** Do not share malware, phishing links, exploits, or attempt to deceive/scam members.",
+    "**6. Protect privacy and safety.** Do not share personal information (yours or others’) or engage in doxxing.",
+    "**7. Follow Discord’s Terms & Guidelines.** Comply with [Discord’s Terms of Service](https://discord.com/terms) and [Community Guidelines](https://discord.com/guidelines).",
+    "**8. Listen to staff.** Moderators and admins may take action to maintain a safe environment. Contact staff respectfully if you need help.",
+)
+
+
+def _rules_fields() -> tuple[str, str]:
+    """Split the shared rules into two balanced embed fields."""
+    half = (len(SERVER_RULES) + 1) // 2
+    return "\n".join(SERVER_RULES[:half]), "\n".join(SERVER_RULES[half:])
+
+
+def build_server_rules_embed() -> discord.Embed:
+    """Rules-only embed for the #rules channel."""
+    embed = discord.Embed(
+        title="📜 Server Rules",
+        description=(
+            "Please read and follow these rules to help keep this community safe, "
+            "friendly, and enjoyable for everyone."
+        ),
+        color=discord.Color.blurple(),
+    )
+    rules_first, rules_second = _rules_fields()
+    embed.add_field(name="Community Rules (1/2)", value=rules_first, inline=False)
+    embed.add_field(name="Community Rules (2/2)", value=rules_second, inline=False)
+    embed.add_field(
+        name="Verification & Support",
+        value=(
+            "• **Verify your TikTok account** in the verification channel to unlock member access and roles.\n"
+            "• **Need help?** Reach out to a moderator or admin respectfully."
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="By participating in this server, you agree to follow these rules.")
+    return embed
+
+
 def build_rules_welcome_embed() -> discord.Embed:
     embed = discord.Embed(
         title="📜 Welcome to the Server!",
@@ -1588,26 +1631,9 @@ def build_rules_welcome_embed() -> discord.Embed:
         ),
         color=discord.Color.blurple(),
     )
-    embed.add_field(
-        name="Server Rules (1/2)",
-        value=(
-            "**1. Be respectful.** Treat everyone with kindness. Harassment, hate speech, discrimination, bullying, or personal attacks are not allowed.\n"
-            "**2. Keep it appropriate.** No NSFW, explicit, or disturbing content. Keep discussions and media suitable for the community.\n"
-            "**3. No spam or self-promotion.** Avoid flooding chats, excessive mentions, repeated messages, or unsolicited advertising/links without permission.\n"
-            "**4. Use the right channels.** Post content in the appropriate channels and follow any pinned guidelines or channel topics."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="Server Rules (2/2)",
-        value=(
-            "**5. No cheating, scams, or malicious activity.** Do not share malware, phishing links, exploits, or attempt to deceive/scam members.\n"
-            "**6. Protect privacy and safety.** Do not share personal information (yours or others’) or engage in doxxing.\n"
-            "**7. Follow Discord’s Terms & Guidelines.** Comply with [Discord’s Terms of Service](https://discord.com/terms) and [Community Guidelines](https://discord.com/guidelines).\n"
-            "**8. Listen to staff.** Moderators and admins may take action to maintain a safe environment. Contact staff respectfully if you need help."
-        ),
-        inline=False,
-    )
+    rules_first, rules_second = _rules_fields()
+    embed.add_field(name="Server Rules (1/2)", value=rules_first, inline=False)
+    embed.add_field(name="Server Rules (2/2)", value=rules_second, inline=False)
     embed.add_field(
         name="Getting Started",
         value=(
@@ -4164,6 +4190,8 @@ def build_help_embed(user) -> discord.Embed:
                 "`!set_verified_role` or `/set_verified_role` — set the verified role\n"
                 "`!unclaim` or `/unclaim` — remove a member's linked TikTok account\n"
                 "`!livesessions` or `/livesessions` — recent live sessions (admin only)\n"
+                "`/welcome-setup` — post the welcome/rules message\n"
+                "`/rules` — post or refresh the server rules in #rules\n"
                 "`/leaderboard` — set this channel as the all-time leaderboard\n"
                 "`/dailyleaderboard` — set this channel as the daily leaderboard\n"
                 "`/monthlyleaderboard` — set this channel as the monthly leaderboard\n"
@@ -4345,7 +4373,7 @@ async def _set_leaderboard_channel(interaction: discord.Interaction, period: str
     old_channel_id = str(get_setting(cfg["channel_setting"], "") or "").strip()
     # Publish the new channel immediately (optimistic cache) so the refresh
     # below targets it without waiting for the Turso write to finish.
-    await _persist_leaderboard_setting(cfg["channel_setting"], str(channel.id))
+    await _persist_bot_setting(cfg["channel_setting"], str(channel.id))
 
     try:
         await update_leaderboard_message(period, force=True)
@@ -4535,6 +4563,73 @@ async def slash_welcome_setup(interaction: discord.Interaction):
         )
         return
     await interaction.followup.send("✅ Welcome/rules message sent to this channel.", ephemeral=True)
+
+
+async def _post_or_update_rules(channel) -> str:
+    """Post the rules once, then edit the tracked message on later runs.
+
+    Returns ``"updated"`` when the existing message was edited and ``"posted"``
+    when a new message was sent. Transient Discord errors propagate so the
+    command can report them instead of posting a duplicate.
+    """
+    embed = build_server_rules_embed()
+    old_msg_id = str(get_setting("rules_message_id", "") or "").strip()
+    old_channel_id = str(get_setting("rules_message_channel_id", "") or "").strip()
+
+    if old_msg_id.isdigit() and old_channel_id.isdigit():
+        if old_channel_id == str(channel.id):
+            try:
+                msg = await channel.fetch_message(int(old_msg_id))
+                await msg.edit(embed=embed)
+                return "updated"
+            except discord.NotFound:
+                pass
+        else:
+            # Channel changed: remove the previous rules message first.
+            try:
+                old_channel = bot.get_channel(int(old_channel_id)) or await bot.fetch_channel(int(old_channel_id))
+                old_msg = await old_channel.fetch_message(int(old_msg_id))
+                await old_msg.delete()
+            except Exception as e:
+                log.warning(
+                    "[Rules] Cannot delete old message %s in channel %s: %s",
+                    old_msg_id, old_channel_id, e,
+                )
+
+    msg = await channel.send(embed=embed)
+    await _persist_bot_setting("rules_message_id", str(msg.id))
+    await _persist_bot_setting("rules_message_channel_id", str(channel.id))
+    return "posted"
+
+
+@bot.tree.command(name="rules", description="Admin: post or refresh the server rules in this channel")
+async def slash_rules_setup(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    if not is_admin_member(interaction.user) or not interaction.guild or not interaction.channel:
+        await interaction.followup.send(
+            "🛡️ This command is restricted to administrators in a server channel.",
+            ephemeral=True,
+        )
+        return
+    try:
+        action = await _post_or_update_rules(interaction.channel)
+    except discord.Forbidden:
+        await interaction.followup.send(
+            f"❌ I cannot post in {interaction.channel.mention}. Grant me **View Channel**, "
+            "**Send Messages**, **Embed Links**, and **Read Message History** there.",
+            ephemeral=True,
+        )
+        return
+    except discord.HTTPException as e:
+        await interaction.followup.send(
+            f"❌ Discord rejected the rules message in {interaction.channel.mention} "
+            f"(`{getattr(e, 'status', '?')}` — {getattr(e, 'text', None) or type(e).__name__}).",
+            ephemeral=True,
+        )
+        return
+    await interaction.followup.send(
+        f"✅ Server rules {action} in {interaction.channel.mention}.", ephemeral=True
+    )
 
 
 @bot.tree.command(name="unclaim", description="Admin: remove a member's linked TikTok account")
