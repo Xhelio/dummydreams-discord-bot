@@ -206,7 +206,7 @@ def view_settings():
                     <div>
                         <label class="field-label">Admin Role IDs</label>
                         <textarea name="admin_role_ids" rows="2" placeholder="One role ID per line">{{ s.admin_role_ids }}</textarea>
-                        <small class="field-help">One role ID per line. Members with any of these roles can use admin commands.</small>
+                        <small class="field-help">One role ID per line. Members with any of these roles can use admin commands. If none of these roles exist in a server (e.g. a newly added one), the guild <strong>Administrator</strong> permission is used instead.</small>
                     </div>
                     <div>
                         <label class="field-label">Verification Channel ID</label>
