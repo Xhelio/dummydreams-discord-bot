@@ -965,7 +965,8 @@ def view_monitor():
         # showing while a host name was already detected).
         connected_status = status in ("connected", "connected_with_handler_error", "reconnected")
         healthy_status = connected_status or status in (
-            "offline", "unavailable", "non_priority_off", "checking", "online_waiting_websocket", "offline_confirmed"
+            "offline", "unavailable", "non_priority_off", "checking", "online_waiting_websocket", "offline_confirmed",
+            "waiting_for_slot",
         )
         grace_pending = status == "grace_pending" or bool(d.get("grace_pending"))
         if grace_pending and not wait_seconds:
@@ -1008,6 +1009,8 @@ def view_monitor():
                 label = "⏳ Limit/cooldown"
         elif status == "online_waiting_websocket":
             label = "🟡 Online (probe) — waiting websocket for LiveIntro"
+        elif status == "waiting_for_slot":
+            label = "🛰️ Waiting for connection slot (studio limit)"
         elif status in ("offline",):
             label = "⚪ Offline (polling)"
         elif status == "offline_confirmed":

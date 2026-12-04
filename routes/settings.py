@@ -116,6 +116,7 @@ def view_settings():
         "coin_only_verification_enabled": get_bool_setting("coin_only_verification_enabled", False),
         "coin_only_min_coins": get_setting("coin_only_min_coins", "100") or "100",
         "verification_click_timeout_seconds": get_setting("verification_click_timeout_seconds", "45") or "45",
+        "max_concurrent_observer_connections": get_setting("max_concurrent_observer_connections", "2") or "2",
     }
     tier_cfg = get_tier_settings()
     tier_cfg["announce_channel_id"] = get_setting("role_tier_announce_channel_id", "") or ""
@@ -291,6 +292,28 @@ def view_settings():
                         <small class="field-help" style="display:block; margin-top:8px;">
                             ⏱️ A too-low value can cut off slow TikTok responses; a too-high value keeps
                             members waiting. 45 seconds is a safe default.
+                        </small>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card">
+                <h2>🛰️ Live Tracking Slots</h2>
+                <div class="form-grid two-col">
+                    <div>
+                        <label class="field-label">Max simultaneous connections</label>
+                        <input type="number" name="max_concurrent_observer_connections" min="1" max="20" step="1" value="{{ s.max_concurrent_observer_connections }}" inputmode="numeric">
+                        <small class="field-help">
+                            Studio seats are limited: once this many accounts are connected at the
+                            same time, other accounts <strong>wait instead of connecting</strong>. Priority
+                            hosts are served first when a slot frees up. Default <strong>2</strong>.
+                        </small>
+                    </div>
+                    <div>
+                        <span class="badge" style="background:#334155;">Studio seats: {{ s.max_concurrent_observer_connections }}</span>
+                        <small class="field-help" style="display:block; margin-top:8px;">
+                            🛰️ Accounts that are live but not connected are still detected via probe
+                            fallback, but gifts/chat are only tracked for connected accounts.
                         </small>
                     </div>
                 </div>
@@ -709,6 +732,13 @@ def save_settings():
         click_timeout = 45
     click_timeout = max(5, min(click_timeout, 120))
     set_setting("verification_click_timeout_seconds", str(click_timeout))
+
+    try:
+        max_slots = int(float(request.form.get("max_concurrent_observer_connections", "2")))
+    except (TypeError, ValueError):
+        max_slots = 2
+    max_slots = max(1, min(max_slots, 20))
+    set_setting("max_concurrent_observer_connections", str(max_slots))
 
     set_setting("role_tiers_mode", request.form.get("role_tiers_mode", "replace"))
     old_reset_enabled = get_bool_setting("role_tier_reset_enabled", False)

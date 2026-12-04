@@ -4759,6 +4759,7 @@ def _log_startup_snapshot() -> None:
         "admin_role_ids",
         "verified_role_id",
         "verified_role_ids",
+        "max_concurrent_observer_connections",
         "live_verification_enabled",
         "live_greeting_enabled",
     )
