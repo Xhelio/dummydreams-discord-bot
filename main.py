@@ -62,7 +62,8 @@ from db import (
     save_verification_status,
     delete_verification_status,
     record_verification_method,
-    get_last_gift_for_tiktok
+    get_last_gift_for_tiktok,
+    get_coin_period_totals,
 )
 from utils import get_schedule_info_async, load_summary_config
 from server import keep_alive
@@ -4035,6 +4036,7 @@ def build_member_coin_embed(member: discord.Member) -> discord.Embed:
         )
 
     _, total_coins, display_name = is_tiktok_user_in_db(tiktok_user)
+    daily_coins, monthly_coins = get_coin_period_totals(tiktok_user)
     last = get_last_gift_for_tiktok(tiktok_user)
 
     embed = discord.Embed(
@@ -4051,6 +4053,8 @@ def build_member_coin_embed(member: discord.Member) -> discord.Embed:
         tiktok_value += f"\n{display_name}"
     embed.add_field(name="TikTok", value=tiktok_value, inline=True)
     embed.add_field(name="Total Coins", value=f"**{int(total_coins or 0):,} c**", inline=True)
+    embed.add_field(name="Daily Coins", value=f"**{int(daily_coins or 0):,} c**\n(today)", inline=True)
+    embed.add_field(name="Monthly Coins", value=f"**{int(monthly_coins or 0):,} c**\n(this month)", inline=True)
 
     if last:
         gift_line = f"**{last['gift_name']}**"
@@ -4090,26 +4094,27 @@ async def mycoins(ctx, member: discord.Member = None):
         await ctx.send(embed=build_member_coin_embed(member))
         return
 
-    conn = get_db_connection()
-    try:
-        res = conn.execute("SELECT tiktok_user FROM user_mappings WHERE discord_id = ?", (str(ctx.author.id),))
-        mapping = res.fetchone()
-        if not mapping:
-            await ctx.send(
-                f"❌ {ctx.author.mention}, you have not verified a TikTok account yet! "
-                f"Use the button in the verification channel."
-            )
-            return
+    if not isinstance(ctx.author, discord.Member):
+        conn = get_db_connection()
+        try:
+            mapping = conn.execute(
+                "SELECT tiktok_user FROM user_mappings WHERE discord_id = ?",
+                (str(ctx.author.id),)
+            ).fetchone()
+            if not mapping:
+                await ctx.send(
+                    f"❌ {ctx.author.mention}, you have not verified a TikTok account yet! "
+                    f"Use the button in the verification channel."
+                )
+                return
+            tiktok_user = mapping[0]
+            _, total_coins, _ = is_tiktok_user_in_db(tiktok_user)
+            await ctx.send(f"📊 **Coin balance for {ctx.author.display_name}:** @{tiktok_user} | **{total_coins} c**")
+        finally:
+            conn.close()
+        return
 
-        tiktok_user = mapping[0]
-        res = conn.execute("SELECT display_name, total_coins FROM tiktok_gifts WHERE tiktok_user = ?", (tiktok_user,))
-        gift_data = res.fetchone()
-        display_name = gift_data[0] if (gift_data and gift_data[0]) else tiktok_user
-        total_coins = gift_data[1] if gift_data else 0
-
-        await ctx.send(f"📊 **Coin balance for {ctx.author.display_name}:** @{tiktok_user} | **{total_coins} c**")
-    finally:
-        conn.close()
+    await ctx.send(embed=build_member_coin_embed(ctx.author))
 
 @bot.command(name="myhistory")
 async def myhistory(ctx):
@@ -4292,17 +4297,19 @@ async def slash_mycoins(interaction: discord.Interaction):
                 (str(interaction.user.id),)
             ).fetchone()
             if not mapping:
-                return None, None, None
+                return None, None, None, None
             tt_user = mapping[0]
             row = conn.execute(
                 "SELECT display_name, total_coins FROM tiktok_gifts WHERE LOWER(tiktok_user) = ?",
                 (tt_user.lower(),)
             ).fetchone()
-            return tt_user, row, None
+            daily, monthly = get_coin_period_totals(tt_user)
+            last = get_last_gift_for_tiktok(tt_user)
+            return tt_user, row, (daily, monthly), last
         finally:
             conn.close()
 
-    tt_user, row, _ = await asyncio.to_thread(_fetch_mycoins)
+    tt_user, row, periods, last = await asyncio.to_thread(_fetch_mycoins)
     if not tt_user:
         await interaction.followup.send("❌ Your account is not verified yet. Use the button in the verification channel.", ephemeral=True)
         return
@@ -4310,13 +4317,27 @@ async def slash_mycoins(interaction: discord.Interaction):
         await interaction.followup.send(f"ℹ️ TikTok account **@{tt_user}** is linked, but no coin data was found yet.", ephemeral=True)
         return
     display_name, total_coins = row
-    msg = (
-        f"👤 **Account Info**\n"
-        f"• Discord: {interaction.user.mention}\n"
-        f"• TikTok: **@{tt_user}** ({display_name or 'No name'})\n"
-        f"• **Total Coins: {int(total_coins or 0):,} c**"
-    )
-    await interaction.followup.send(msg, ephemeral=True)
+    daily, monthly = periods
+    lines = [
+        "👤 **Account Info**",
+        f"• Discord: {interaction.user.mention}",
+        f"• TikTok: **@{tt_user}** ({display_name or 'No name'})",
+        f"• **Total Coins: {int(total_coins or 0):,} c**",
+        f"• **Daily Coins: {int(daily or 0):,} c** (today)",
+        f"• **Monthly Coins: {int(monthly or 0):,} c** (this month)",
+    ]
+    if last:
+        gift_line = f"**{last['gift_name']}**"
+        if last["gift_count"] > 1:
+            gift_line += f" × {last['gift_count']}"
+        gift_line += f" — **{last['coins']:,} c**"
+        when = last["log_datetime"] or f"{last['log_date']} {last['log_time']}".strip()
+        target = f"to **@{last['target_username']}**" if last["target_username"] else ""
+        lines.append(f"• Last Gift: {gift_line}")
+        lines.append(f"• Last Gift Date: `{when} WIB`{(' ' + target) if target else ''}")
+    else:
+        lines.append("• Last Gift: ⚠️ No gift recorded yet.")
+    await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
 async def _send_coin_report(interaction: discord.Interaction, member: discord.Member = None):

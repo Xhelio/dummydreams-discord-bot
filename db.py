@@ -4949,6 +4949,39 @@ def get_monthly_top_supporters():
     finally:
         conn.close()
 
+
+def get_coin_period_totals(tiktok_user: str) -> tuple:
+    """Return ``(daily_coins, monthly_coins)`` for a TikTok viewer (WIB).
+
+    Daily = today's row in ``daily_tiktok_gifts``; monthly = the sum of every
+    row for the current month. Both are computed in a single round trip so the
+    coin report command does not hammer the database.
+    """
+    u_clean = str(tiktok_user or "").lower().lstrip("@").strip()
+    if not u_clean:
+        return 0, 0
+    wib = pytz.timezone("Asia/Jakarta")
+    today_str = datetime.now(wib).strftime("%Y-%m-%d")
+    month_prefix = datetime.now(wib).strftime("%Y-%m")
+    conn = get_db_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT
+              COALESCE((SELECT coins FROM daily_tiktok_gifts
+                         WHERE date = ? AND LOWER(tiktok_user) = ?), 0) AS daily,
+              COALESCE((SELECT SUM(coins) FROM daily_tiktok_gifts
+                         WHERE date LIKE ? AND LOWER(tiktok_user) = ?), 0) AS monthly
+            """,
+            (today_str, u_clean, month_prefix + "%", u_clean),
+        ).fetchone()
+        if not row:
+            return 0, 0
+        return int(row[0] or 0), int(row[1] or 0)
+    finally:
+        conn.close()
+
+
 def _normalize_discord_id(value) -> str:
     """Normalize Discord snowflake IDs to a digit string (no float/precision loss)."""
     if value is None:
