@@ -178,12 +178,25 @@ def get_admin_role_ids() -> list:
 
 
 def is_admin_member(member) -> bool:
-    """Admin = any configured admin role, or server administrator when no role is set."""
+    """Admin = any configured admin role, or server administrator when no role is set.
+
+    Role IDs are server-specific. When the configured admin role IDs do not
+    exist in the member's guild (e.g. the bot was just added to a new server and
+    that server's admin role was never added to the list), fall back to the
+    guild Administrator permission so the bot is not locked out there. As soon
+    as at least one configured role exists in the guild, the role check is
+    strict again (the member must have one of them).
+    """
     if member is None:
         return False
     role_ids = get_admin_role_ids()
     if role_ids and isinstance(member, discord.Member):
-        return any(r.id in role_ids for r in member.roles)
+        guild = getattr(member, "guild", None)
+        configured_in_guild = [
+            rid for rid in role_ids if guild is not None and guild.get_role(rid) is not None
+        ]
+        if configured_in_guild:
+            return any(r.id in role_ids for r in member.roles)
     perms = getattr(member, "guild_permissions", None)
     return bool(perms and perms.administrator)
 
