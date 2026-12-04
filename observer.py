@@ -756,6 +756,156 @@ def _has_fresh_host_detection(current_host: str, detected_this_connection: bool)
     )
 
 
+# ---------------------------------------------------------------------------
+# Concurrent connection cap (studio seats).
+#
+# Only a limited number of accounts can be live at the same time (studio
+# seats). Once the limit is reached, additional accounts must NOT open a
+# websocket: they wait for a free slot instead, so sign-server/EulerStream
+# quota is not burned on connections that cannot be tracked anyway.
+# ---------------------------------------------------------------------------
+DEFAULT_MAX_CONCURRENT_OBSERVER_CONNECTIONS = 2
+_OBSERVER_SLOT_POLL_SECONDS = 30
+_OBSERVER_SLOT_LOCK = None
+_OBSERVER_ACTIVE_SLOTS = 0
+# Entries: (priority: bool, asyncio.Future, username). The future resolves when
+# the slot has been handed over (the count already includes this waiter).
+_OBSERVER_SLOT_WAITERS = []
+
+
+def get_max_concurrent_observer_connections() -> int:
+    """Max simultaneous observer websocket connections (bot_settings, default 2)."""
+    try:
+        raw = str(get_setting(
+            "max_concurrent_observer_connections",
+            str(DEFAULT_MAX_CONCURRENT_OBSERVER_CONNECTIONS),
+        ) or "").strip()
+        value = int(float(raw)) if raw else DEFAULT_MAX_CONCURRENT_OBSERVER_CONNECTIONS
+    except Exception:
+        value = DEFAULT_MAX_CONCURRENT_OBSERVER_CONNECTIONS
+    return max(1, min(value, 50))
+
+
+def get_connection_slot_snapshot() -> dict:
+    """Diagnostics: how many connection slots are used/waiting right now."""
+    return {
+        "active": _OBSERVER_ACTIVE_SLOTS,
+        "limit": get_max_concurrent_observer_connections(),
+        "waiting": sum(1 for _p, fut, _u in _OBSERVER_SLOT_WAITERS if not fut.done()),
+    }
+
+
+def _observer_slot_lock() -> asyncio.Lock:
+    global _OBSERVER_SLOT_LOCK
+    if _OBSERVER_SLOT_LOCK is None:
+        _OBSERVER_SLOT_LOCK = asyncio.Lock()
+    return _OBSERVER_SLOT_LOCK
+
+
+def _grant_free_observer_slot_locked() -> None:
+    """Hand free slots to waiters (priority first, FIFO within a class).
+
+    Must be called while holding the slot lock.
+    """
+    global _OBSERVER_ACTIVE_SLOTS
+    # Drop stale entries (cancelled or timed-out waiters).
+    _OBSERVER_SLOT_WAITERS[:] = [e for e in _OBSERVER_SLOT_WAITERS if not e[1].done()]
+    while _OBSERVER_ACTIVE_SLOTS < get_max_concurrent_observer_connections():
+        chosen = None
+        for idx, (priority, fut, _user) in enumerate(_OBSERVER_SLOT_WAITERS):
+            if priority:
+                chosen = idx
+                break
+            if chosen is None:
+                chosen = idx
+        if chosen is None:
+            return
+        _p, fut, _user = _OBSERVER_SLOT_WAITERS.pop(chosen)
+        _OBSERVER_ACTIVE_SLOTS += 1
+        fut.set_result(True)
+
+
+async def acquire_observer_connection_slot(username: str, priority: bool) -> None:
+    """Block until this observer may open a websocket connection.
+
+    When ``max_concurrent_observer_connections`` accounts are already connected,
+    this waits instead of connecting. Priority hosts are served before
+    non-priority hosts when a slot becomes free.
+    """
+    global _OBSERVER_ACTIVE_SLOTS
+    lock = _observer_slot_lock()
+    waited = 0
+    logged_waiting = False
+    while True:
+        async with lock:
+            _OBSERVER_SLOT_WAITERS[:] = [e for e in _OBSERVER_SLOT_WAITERS if not e[1].done()]
+            if _OBSERVER_ACTIVE_SLOTS < get_max_concurrent_observer_connections():
+                priority_waiting = any(
+                    p for p, fut, _u in _OBSERVER_SLOT_WAITERS if not fut.done()
+                )
+                if priority or not priority_waiting:
+                    _OBSERVER_ACTIVE_SLOTS += 1
+                    return
+            fut = asyncio.get_running_loop().create_future()
+            _OBSERVER_SLOT_WAITERS.append((bool(priority), fut, username))
+        if not logged_waiting:
+            logged_waiting = True
+            snap = get_connection_slot_snapshot()
+            print(
+                f"[Observer System] @{username} waiting for a free tracking slot "
+                f"({snap['active']}/{snap['limit']} connected, {snap['waiting']} waiting)."
+            )
+            try:
+                runtime_status.update_observer_diag(
+                    username, status="waiting_for_slot", wait_seconds=0
+                )
+            except Exception:
+                pass
+            try:
+                log_activity_event(
+                    "system",
+                    f"[Debug @{username}] Connection slot limit reached "
+                    f"({snap['active']}/{snap['limit']}); waiting for a free slot.",
+                    username,
+                )
+            except Exception:
+                pass
+        try:
+            await asyncio.wait({fut}, timeout=_OBSERVER_SLOT_POLL_SECONDS)
+            async with lock:
+                if fut.done() and not fut.cancelled():
+                    return
+                # Poll timeout: drop our waiter and re-evaluate (the limit may
+                # have been changed in the admin panel while we waited).
+                _OBSERVER_SLOT_WAITERS[:] = [e for e in _OBSERVER_SLOT_WAITERS if e[1] is not fut]
+        except asyncio.CancelledError:
+            async with lock:
+                if fut.done() and not fut.cancelled():
+                    # The slot was handed over right before cancellation.
+                    _OBSERVER_ACTIVE_SLOTS -= 1
+                    _grant_free_observer_slot_locked()
+                else:
+                    _OBSERVER_SLOT_WAITERS[:] = [e for e in _OBSERVER_SLOT_WAITERS if e[1] is not fut]
+            raise
+        waited += _OBSERVER_SLOT_POLL_SECONDS
+        try:
+            runtime_status.update_observer_diag(
+                username, status="waiting_for_slot", wait_seconds=waited
+            )
+        except Exception:
+            pass
+
+
+async def release_observer_connection_slot() -> None:
+    """Give back one connection slot and wake the next waiting observer."""
+    global _OBSERVER_ACTIVE_SLOTS
+    lock = _observer_slot_lock()
+    async with lock:
+        if _OBSERVER_ACTIVE_SLOTS > 0:
+            _OBSERVER_ACTIVE_SLOTS -= 1
+        _grant_free_observer_slot_locked()
+
+
 async def start_single_observer(tiktok_username: str, announcement_callback, role_callback, comment_callback=None):
     username_clean = tiktok_username.lower().lstrip("@")
     # Notifications from this observer task should always name the host.
@@ -1677,6 +1827,17 @@ async def start_single_observer(tiktok_username: str, announcement_callback, rol
                     username_clean, "total", time.perf_counter() - gift_started
                 )
 
+        slot_held = False
+        # Max concurrent websocket connections (studio seats). Once the limit is
+        # reached this account waits here instead of opening another websocket,
+        # so other accounts are not tracked while no seat is available. This is
+        # placed right before the cycle try/finally so the slot is always
+        # released (the finally runs on every exit path below).
+        await acquire_observer_connection_slot(
+            username_clean, priority=(connect_mode == "normal")
+        )
+        slot_held = True
+
         cycle_error = None
         client_task = None
         try:
@@ -1872,6 +2033,12 @@ async def start_single_observer(tiktok_username: str, announcement_callback, rol
                         await res
             except Exception as e:
                 print(f"[{username_clean}] Client HTTP cleanup error: {e}")
+            if slot_held:
+                slot_held = False
+                try:
+                    await release_observer_connection_slot()
+                except Exception as e:
+                    print(f"[{username_clean}] Connection slot release error: {e}")
 
         # Secondary probe: if the event client didn't connect but TikTok reports live,
         # mark status/announcement so the dashboard is not stuck on "No Live Now".
@@ -2299,7 +2466,14 @@ async def run_all_observers(announcement_callback, role_callback, comment_callba
 
         try:
             summary = ", ".join(f"@{u}:{target_modes.get(u,'normal')}" for u in target_users) or "(none)"
-            runtime_status.update_observer_diag("_supervisor", status="running", targets=summary)
+            snap = get_connection_slot_snapshot()
+            runtime_status.update_observer_diag(
+                "_supervisor",
+                status="running",
+                targets=summary,
+                connection_slots=f"{snap['active']}/{snap['limit']}",
+                slots_waiting=snap["waiting"],
+            )
         except Exception:
             pass
 

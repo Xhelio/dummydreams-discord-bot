@@ -2768,6 +2768,8 @@ def init_db():
             "role_tier_last_reset": now_str,
             "non_priority_mode": "slow",  # slow | off (for non-prioritized active hosts)
             "non_priority_slow_seconds": "300",
+            # Studio seats: max accounts tracked (websocket) at the same time.
+            "max_concurrent_observer_connections": "2",
             # Coin-only verification: grant the verified role when a claimed
             # TikTok account already has at least N coins (no proof required).
             "coin_only_verification_enabled": "0",

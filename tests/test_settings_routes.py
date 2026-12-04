@@ -323,6 +323,30 @@ def test_save_settings_accepts_legacy_single_role_fields(monkeypatch):
     assert saved["admin_role_ids"] == "[456]"
 
 
+def test_save_settings_clamps_max_concurrent_connections(monkeypatch):
+    saved = _patch_save_settings(monkeypatch)
+
+    response = _client().post(
+        "/admin/settings/save",
+        data={"master_enabled": "1", "max_concurrent_observer_connections": "99"},
+    )
+
+    assert response.status_code == 302
+    assert saved["max_concurrent_observer_connections"] == "20"
+
+
+def test_save_settings_falls_back_to_two_slots_on_invalid_value(monkeypatch):
+    saved = _patch_save_settings(monkeypatch)
+
+    response = _client().post(
+        "/admin/settings/save",
+        data={"master_enabled": "1", "max_concurrent_observer_connections": "abc"},
+    )
+
+    assert response.status_code == 302
+    assert saved["max_concurrent_observer_connections"] == "2"
+
+
 def test_settings_page_has_sticky_save_bar_and_dirty_state(monkeypatch):
     monkeypatch.setattr(settings, "get_bool_setting", lambda key, default=False: default)
     monkeypatch.setattr(settings, "get_setting", lambda key, default="": default)
