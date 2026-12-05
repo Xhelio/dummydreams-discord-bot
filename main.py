@@ -147,6 +147,19 @@ class _LoggingCommandTree(app_commands.CommandTree):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         _bind_interaction_context(interaction)
+        if (
+            interaction.guild is not None
+            and not guild_commands_allowed(interaction.guild.id)
+        ):
+            try:
+                await interaction.response.send_message(
+                    "⛔ The bot is not active in this server. Commands are only accepted "
+                    "in the servers configured in Bot Settings → Server Whitelist.",
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
+            return False
         return True
 
 
@@ -215,15 +228,31 @@ def is_admin(ctx) -> bool:
     return is_admin_member(ctx.author)
 
 
+def guild_commands_allowed(guild_id) -> bool:
+    """Server whitelist: when enabled, only listed servers may use commands.
+
+    Applies to everyone (including admins) so the bot is truly inactive in
+    unlisted servers. DMs (no guild) are unaffected. An enabled whitelist with
+    an empty list rejects every server.
+    """
+    if not get_bool_setting("allowed_guilds_enabled", False):
+        return True
+    allowed = get_int_list_setting("allowed_guild_ids")
+    return guild_id in allowed
+
+
 @bot.check
 async def global_bot_check(ctx):
     if not get_bool_setting("master_enabled", True):
         raise commands.CheckFailure("bot_disabled")
-    if ctx.guild and get_bool_setting("allowed_channels_enabled", False):
-        if not is_admin_member(ctx.author):
-            allowed = get_int_list_setting("allowed_channel_ids")
-            if ctx.channel.id not in allowed:
-                raise commands.CheckFailure("channel_not_allowed")
+    if ctx.guild:
+        if not guild_commands_allowed(ctx.guild.id):
+            raise commands.CheckFailure("guild_not_allowed")
+        if get_bool_setting("allowed_channels_enabled", False):
+            if not is_admin_member(ctx.author):
+                allowed = get_int_list_setting("allowed_channel_ids")
+                if ctx.channel.id not in allowed:
+                    raise commands.CheckFailure("channel_not_allowed")
     return True
 
 def _note_interaction_lag(interaction: discord.Interaction, label: str):
@@ -3799,6 +3828,8 @@ async def on_command_error(ctx, error):
         )
         if "bot_disabled" in key:
             message = "⛔ The bot is currently disabled by an administrator."
+        elif "guild_not_allowed" in key:
+            message = "⛔ The bot is not active in this server."
         elif "channel_not_allowed" in key:
             message = "⛔ This channel is not allowed to use bot commands."
         else:
@@ -4839,6 +4870,7 @@ def _log_startup_snapshot() -> None:
         "live_tracking_enabled",
         "leaderboard_enabled",
         "allowed_channels_enabled",
+        "allowed_guilds_enabled",
         "admin_role_id",
         "admin_role_ids",
         "verified_role_id",
@@ -4861,6 +4893,10 @@ def _log_startup_snapshot() -> None:
         snapshot["allowed_channels"] = len(get_int_list_setting("allowed_channel_ids"))
     except Exception:
         snapshot["allowed_channels"] = "?"
+    try:
+        snapshot["allowed_guilds"] = len(get_int_list_setting("allowed_guild_ids"))
+    except Exception:
+        snapshot["allowed_guilds"] = "?"
     try:
         snapshot["role_tiers"] = len(get_role_tiers() or [])
     except Exception:
