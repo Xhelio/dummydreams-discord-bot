@@ -34,6 +34,7 @@ from db import (
 )
 from verification import fetch_tiktok_display_name
 from styles import BASE_CSS, NAV_HTML, AUTO_REFRESH_JS
+from runtime_status import get_bot_instance
 
 settings_bp = Blueprint("settings", __name__, url_prefix="/admin")
 
@@ -81,6 +82,27 @@ def _checkbox(name: str) -> str:
     return "1" if request.form.get(name) else "0"
 
 
+def _current_guilds() -> list:
+    """The Discord servers the bot is currently in, with their IDs.
+
+    Shown in the admin panel so the operator can copy a server ID into the
+    allowed-servers whitelist without hunting for it in Discord settings.
+    """
+    try:
+        bot = get_bot_instance()
+    except Exception:
+        bot = None
+    if bot is None:
+        return []
+    guilds = []
+    for g in list(getattr(bot, "guilds", []) or []):
+        try:
+            guilds.append({"id": int(g.id), "name": getattr(g, "name", "") or str(g.id)})
+        except Exception:
+            continue
+    return guilds
+
+
 @settings_bp.route("/settings", methods=["GET"])
 def view_settings():
     master = get_bool_setting("master_enabled", True)
@@ -113,6 +135,8 @@ def view_settings():
         "monthly_leaderboard_channel_id": get_setting("monthly_leaderboard_channel_id", "") or "",
         "allowed_channel_ids": "\n".join(str(x) for x in get_json_list_setting("allowed_channel_ids")),
         "allowed_channels_enabled": get_bool_setting("allowed_channels_enabled", False),
+        "allowed_guild_ids": "\n".join(str(x) for x in get_json_list_setting("allowed_guild_ids")),
+        "allowed_guilds_enabled": get_bool_setting("allowed_guilds_enabled", False),
         "coin_only_verification_enabled": get_bool_setting("coin_only_verification_enabled", False),
         "coin_only_min_coins": get_setting("coin_only_min_coins", "100") or "100",
         "verification_click_timeout_seconds": get_setting("verification_click_timeout_seconds", "45") or "45",
@@ -128,6 +152,10 @@ def view_settings():
     tiers_permanent = get_role_tiers("permanent")
     saved = request.args.get("saved") == "1"
     flash_msg = request.args.get("msg", "").strip()
+    current_guilds = _current_guilds()
+    allowed_guild_id_set = set(
+        int(x) for x in get_json_list_setting("allowed_guild_ids") if str(x).lstrip("-").isdigit()
+    )
     signer_configured = bool((os.environ.get("SIGN_API_KEY") or os.environ.get("TIKTOK_SIGN_API_KEY") or "").strip())
     flash_type = request.args.get("msg_type", "success").strip() or "success"
 
@@ -248,6 +276,49 @@ def view_settings():
                         </label>
                     </div>
                 </div>
+            </div>
+
+            <div class="card">
+                <h2>🚪 Allowed Servers (Guild Whitelist)</h2>
+                <p class="muted">List the Discord servers where the bot should accept commands.
+                   When enabled, the bot is <strong>inactive in any server not listed here</strong>
+                   (applies to admins too). When off, every server the bot is in is allowed.</p>
+                <div class="form-grid two-col">
+                    <div class="full-col">
+                        <label class="field-label">Allowed Server IDs</label>
+                        <textarea name="allowed_guild_ids" rows="2" placeholder="One server ID per line">{{ s.allowed_guild_ids }}</textarea>
+                        <label class="inline-check">
+                            <input type="checkbox" name="allowed_guilds_enabled" value="1" {% if s.allowed_guilds_enabled %}checked{% endif %}>
+                            Only accept commands in the servers above (off = every server allowed)
+                        </label>
+                        <small class="field-help">⚠️ With it ON and an empty list, the bot will accept commands in no server.</small>
+                    </div>
+                </div>
+                {% if current_guilds %}
+                <div style="margin-top:14px;">
+                    <label class="field-label" style="margin-top:0;">Servers the bot is currently in</label>
+                    <div class="table-scroll">
+                    <table>
+                        <tr><th>Server</th><th>Server ID</th><th>Status</th></tr>
+                        {% for g in current_guilds %}
+                        <tr>
+                            <td>{{ g.name }}</td>
+                            <td><code>{{ g.id }}</code></td>
+                            <td>
+                                {% if not s.allowed_guilds_enabled %}
+                                <span class="badge badge-inactive">whitelist off</span>
+                                {% elif g.id in allowed_guild_id_set %}
+                                <span class="badge badge-active">allowed</span>
+                                {% else %}
+                                <span class="badge" style="background:#b45309; color:#fef3c7;">not allowed</span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </table>
+                    </div>
+                </div>
+                {% endif %}
             </div>
 
             <div class="card">
@@ -665,6 +736,8 @@ def view_settings():
         flash_type=flash_type,
         non_priority_mode=non_priority_mode,
         non_priority_slow_seconds=non_priority_slow_seconds,
+        current_guilds=current_guilds,
+        allowed_guild_id_set=allowed_guild_id_set,
     )
 
 
@@ -719,6 +792,11 @@ def save_settings():
     set_setting(
         "allowed_channel_ids",
         json.dumps(_parse_id_list(request.form.get("allowed_channel_ids", "")))
+    )
+    set_setting("allowed_guilds_enabled", _checkbox("allowed_guilds_enabled"))
+    set_setting(
+        "allowed_guild_ids",
+        json.dumps(_parse_id_list(request.form.get("allowed_guild_ids", "")))
     )
     set_setting(
         "announcement_channel_ids",
