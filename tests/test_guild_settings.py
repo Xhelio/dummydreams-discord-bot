@@ -58,7 +58,6 @@ def test_guild_int_list_parses_override_and_fallback(monkeypatch):
 
 def test_guild_setting_exact_detects_real_override(monkeypatch):
     _fake_store(monkeypatch)
-    store = {}
     # Exact read only sees a guild's own namespaced key (no global fallback).
     assert db.get_guild_setting_exact(1, "leaderboard_channel_id") is None
     db.set_guild_setting(1, "leaderboard_channel_id", "123")
