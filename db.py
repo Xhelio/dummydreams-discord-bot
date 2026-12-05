@@ -5262,13 +5262,89 @@ def get_json_list_setting(key: str) -> list:
 
 
 def get_int_list_setting(key: str) -> list:
+    """Parse an int-list setting, falling back to comma/space separated values."""
+    return _parse_int_list(get_json_list_setting(key))
+
+
+def _parse_int_list(raw) -> list:
+    """Parse a list of integers from a JSON array or a comma/space string."""
     result = []
-    for item in get_json_list_setting(key):
+    if raw is None:
+        raw = "[]"
+    if isinstance(raw, (list, tuple, set)):
+        items = raw
+    else:
+        try:
+            items = json.loads(raw)
+            if not isinstance(items, list):
+                items = [items]
+        except Exception:
+            items = [p.strip() for p in re.split(r"[\s,]+", str(raw)) if p.strip()]
+    for item in items:
         try:
             result.append(int(str(item).strip()))
         except (TypeError, ValueError):
             continue
     return result
+
+
+# ---------------------------------------------------------------------------
+# Guild-scoped settings: per-server overrides with a global fallback.
+#
+# Each override lives under a namespaced key in the SAME bot_settings table, so
+# the existing settings cache and write-queue machinery apply without changes.
+# A guild without an override simply inherits the global value.
+# ---------------------------------------------------------------------------
+_GUILD_SETTING_PREFIX = "guild"
+
+
+def _guild_setting_key(guild_id, key):
+    return f"{_GUILD_SETTING_PREFIX}:{guild_id}:{key}"
+
+
+def get_guild_setting(guild_id, key, default=None):
+    """Read a guild-scoped setting, falling back to the global value.
+
+    A guild without an override inherits the global value, so a single-bot
+    install (no per-server differences) behaves exactly like before.
+    """
+    if guild_id:
+        namespaced = get_setting(_guild_setting_key(guild_id, key), None)
+        if namespaced is not None:
+            return namespaced
+    return get_setting(key, default)
+
+
+def set_guild_setting(guild_id, key, value):
+    """Store a per-server override, or the global value when guild_id is None."""
+    if guild_id:
+        set_setting(_guild_setting_key(guild_id, key), value)
+    else:
+        set_setting(key, value)
+
+
+def get_guild_setting_exact(guild_id, key, default=None):
+    """Read ONLY a guild's own override (no global fallback); default when absent.
+
+    Used to detect whether a specific server actually set a value so the periodic
+    loop can tell "server B has its own leaderboard channel" from "B just inherits
+    the global default".
+    """
+    if not guild_id:
+        return default
+    return get_setting(_guild_setting_key(guild_id, key), default)
+
+
+def queue_guild_setting(guild_id, key, value) -> bool:
+    """Async-safe guild-scoped write; mirrors queue_setting for background loops."""
+    if guild_id:
+        return queue_setting(_guild_setting_key(guild_id, key), value)
+    return queue_setting(key, value)
+
+
+def get_guild_int_list(guild_id, key) -> list:
+    """Int list for a guild-scoped setting, falling back to the global value."""
+    return _parse_int_list(get_guild_setting(guild_id, key))
 
 
 def is_feature_enabled(feature: str) -> bool:

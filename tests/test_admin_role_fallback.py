@@ -37,7 +37,9 @@ def _make_member(member_role_ids, guild_role_ids, admin):
 
 def _patch(monkeypatch, role_ids):
     monkeypatch.setattr(main, "discord", _FakeDiscord)
-    monkeypatch.setattr(main, "get_admin_role_ids", lambda: list(role_ids))
+    # is_admin_member now looks up the guild-scoped admin roles, so the stub
+    # must accept the optional guild_id argument.
+    monkeypatch.setattr(main, "get_admin_role_ids", lambda guild_id=None: list(role_ids))
 
 
 def test_configured_admin_role_in_guild_allows_that_role(monkeypatch):

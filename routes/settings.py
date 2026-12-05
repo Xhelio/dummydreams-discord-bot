@@ -197,6 +197,12 @@ def view_settings():
 
             <div class="card">
                 <h2>🆔 Discord Channels &amp; Roles</h2>
+                <p class="muted" style="margin:0 0 12px;">
+                    These values are the <strong>global defaults</strong> for every server. Per-server
+                    overrides are created by running the matching command inside that server
+                    (<code>/set_verified_role</code>, <code>/verification setup</code>,
+                    <code>/leaderboard</code> …); a server without its own override uses the values here.
+                </p>
                 <div class="form-grid two-col">
                     <div>
                         <label class="field-label">Verified Role IDs</label>

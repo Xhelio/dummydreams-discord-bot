@@ -50,6 +50,11 @@ from db import (
     prune_activity_logs,
     get_bool_setting,
     get_int_list_setting,
+    get_guild_setting,
+    set_guild_setting,
+    queue_guild_setting,
+    get_guild_int_list,
+    get_guild_setting_exact,
     get_announcement_channel_ids,
     get_active_live_announcements_for_account,
     get_role_tiers,
@@ -163,18 +168,21 @@ if __name__ == "__main__":
     sys.modules.setdefault("main", sys.modules[__name__])
 
 
-def get_admin_role_ids() -> list:
-    """Return every configured admin role ID.
+def get_admin_role_ids(guild_id=None) -> list:
+    """Return every configured admin role ID for a guild, falling back to global.
 
-    The new setting stores a JSON list in ``admin_role_ids``. Older installs
-    still have a single ``admin_role_id`` value, so fall back to it.
+    The setting stores a JSON list in ``admin_role_ids``. Older installs still
+    have a single ``admin_role_id`` value, so fall back to it. When called with
+    a guild, a per-server override is honoured first; otherwise the global
+    value applies to every server the bot is in.
     """
-    ids = get_int_list_setting("admin_role_ids")
+    ids = get_guild_int_list(guild_id, "admin_role_ids")
     if ids:
         return list(dict.fromkeys(ids))
-    legacy = get_setting("admin_role_id", "") or ""
-    if legacy.strip().isdigit():
-        return [int(legacy.strip())]
+    legacy = get_guild_setting(guild_id, "admin_role_id", "") or ""
+    legacy = str(legacy).strip()
+    if legacy.isdigit():
+        return [int(legacy)]
     return []
 
 
@@ -190,7 +198,8 @@ def is_admin_member(member) -> bool:
     """
     if member is None:
         return False
-    role_ids = get_admin_role_ids()
+    guild_id = getattr(getattr(member, "guild", None), "id", None)
+    role_ids = get_admin_role_ids(guild_id)
     if role_ids and isinstance(member, discord.Member):
         guild = getattr(member, "guild", None)
         configured_in_guild = [
@@ -509,13 +518,13 @@ def get_verified_roles(guild: discord.Guild) -> list:
             seen.add(role.id)
             roles.append(role)
 
-    # 1. Cek dari bot_settings di database (multi-ID, lalu fallback single ID)
-    for role_id in get_int_list_setting("verified_role_ids"):
+    # 1. Cek dari bot_settings di database (per-server, fallback global, multi-ID)
+    for role_id in get_guild_int_list(guild.id, "verified_role_ids"):
         add(guild.get_role(role_id))
     if not roles:
-        role_id_str = get_setting("verified_role_id", "") or ""
-        if role_id_str.strip().isdigit():
-            add(guild.get_role(int(role_id_str.strip())))
+        role_id_str = get_guild_setting(guild.id, "verified_role_id", "") or ""
+        if str(role_id_str).strip().isdigit():
+            add(guild.get_role(int(str(role_id_str).strip())))
     # 2. Cek dari environment variable
     if not roles:
         env_id = os.environ.get("VERIFIED_ROLE_ID", "") or ""
@@ -1399,6 +1408,18 @@ async def _persist_bot_setting(key: str, value: str) -> bool:
         return False
 
 
+async def _persist_guild_setting(guild_id, key: str, value: str) -> bool:
+    """Persist a guild-scoped setting without blocking the event loop."""
+    if queue_guild_setting(guild_id, key, value):
+        return True
+    try:
+        await asyncio.to_thread(set_guild_setting, guild_id, key, value)
+        return True
+    except Exception as e:
+        log.warning("[Settings] Could not persist guild:%s %s: %s", guild_id, key, e)
+        return False
+
+
 async def _resolve_leaderboard_channel(channel_id: str):
     channel = bot.get_channel(int(channel_id))
     if channel:
@@ -1442,7 +1463,7 @@ async def _find_tracked_leaderboard_message(channel, period: str):
     return found
 
 
-async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force: bool = False) -> bool:
+async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force: bool = False, guild_id=None) -> bool:
     """Refresh one leaderboard message. Returns True when posted or edited.
 
     The tracked message is always edited in place. A new message is only sent
@@ -1452,6 +1473,9 @@ async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force
 
     ``force`` bypasses the leaderboard feature toggle so an admin command can
     show the message immediately even while periodic updates are disabled.
+
+    ``guild_id`` scopes the channel/message settings to one server; when None
+    the global (default) leaderboard settings are used.
     """
     if not force and not is_feature_enabled("leaderboard"):
         return False
@@ -1460,7 +1484,7 @@ async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force
     # decide to send a new message.
     async with _LEADERBOARD_UPDATE_LOCK:
         cfg = _LEADERBOARD_CONFIG[period]
-        channel_id = str(get_setting(cfg["channel_setting"], "") or "").strip()
+        channel_id = str(get_guild_setting(guild_id, cfg["channel_setting"], "") or "").strip()
         if not channel_id.isdigit():
             return False
         channel = await _resolve_leaderboard_channel(channel_id)
@@ -1472,8 +1496,8 @@ async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force
             cfg["title"], rows, cfg["value_label"], marker=_leaderboard_marker(period)
         )
 
-        message_id = str(get_setting(cfg["message_setting"], "") or "").strip()
-        tracked_channel_id = str(get_setting(cfg["message_channel_setting"], "") or "").strip()
+        message_id = str(get_guild_setting(guild_id, cfg["message_setting"], "") or "").strip()
+        tracked_channel_id = str(get_guild_setting(guild_id, cfg["message_channel_setting"], "") or "").strip()
 
         if message_id and tracked_channel_id and tracked_channel_id != str(channel.id):
             # Explicit relocation (admin changed the channel): delete the old
@@ -1492,8 +1516,8 @@ async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force
                     period, message_id, tracked_channel_id, e,
                 )
             message_id = ""
-            await _persist_bot_setting(cfg["message_setting"], "")
-            await _persist_bot_setting(cfg["message_channel_setting"], "")
+            await _persist_guild_setting(guild_id, cfg["message_setting"], "")
+            await _persist_guild_setting(guild_id, cfg["message_channel_setting"], "")
 
         if message_id and (not tracked_channel_id or tracked_channel_id == str(channel.id)):
             try:
@@ -1513,7 +1537,7 @@ async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force
             else:
                 try:
                     await tracked_msg.edit(embed=embed)
-                    await _persist_bot_setting(cfg["message_channel_setting"], str(channel.id))
+                    await _persist_guild_setting(guild_id, cfg["message_channel_setting"], str(channel.id))
                     return True
                 except discord.NotFound:
                     message_id = ""
@@ -1532,8 +1556,8 @@ async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force
             if existing is not None:
                 try:
                     await existing.edit(embed=embed)
-                    await _persist_bot_setting(cfg["message_setting"], str(existing.id))
-                    await _persist_bot_setting(cfg["message_channel_setting"], str(channel.id))
+                    await _persist_guild_setting(guild_id, cfg["message_setting"], str(existing.id))
+                    await _persist_guild_setting(guild_id, cfg["message_channel_setting"], str(channel.id))
                     return True
                 except Exception as e:
                     log.warning(
@@ -1543,19 +1567,29 @@ async def update_leaderboard_message(period: str = LEADERBOARD_ALLTIME, *, force
                     return False
 
         msg = await channel.send(embed=embed)
-        await _persist_bot_setting(cfg["message_setting"], str(msg.id))
-        await _persist_bot_setting(cfg["message_channel_setting"], str(channel.id))
+        await _persist_guild_setting(guild_id, cfg["message_setting"], str(msg.id))
+        await _persist_guild_setting(guild_id, cfg["message_channel_setting"], str(channel.id))
         return True
 
 
 async def leaderboard_loop():
     await asyncio.sleep(15)
     while True:
-        for period in _LEADERBOARD_CONFIG:
+        for period, cfg in _LEADERBOARD_CONFIG.items():
+            # Global (default) board first.
             try:
                 await update_leaderboard_message(period)
             except Exception as e:
-                print(f"[Leaderboard:{period}] Update failed: {e}")
+                print(f"[Leaderboard:{period}] Global update failed: {e}")
+            # Per-server boards: only those that set their own channel.
+            for guild in list(bot.guilds):
+                has_own_channel = bool(get_guild_setting_exact(guild.id, cfg["channel_setting"]))
+                if not has_own_channel:
+                    continue
+                try:
+                    await update_leaderboard_message(period, guild_id=guild.id)
+                except Exception as e:
+                    print(f"[Leaderboard:{period}] Update failed for guild {guild.id}: {e}")
         await asyncio.sleep(180)
 
 
@@ -1701,18 +1735,31 @@ def build_rules_welcome_embed() -> discord.Embed:
     return embed
 
 
-async def send_verification_panel(channel):
+async def send_verification_panel(channel, guild_id=None):
+    """Post the panel in ``channel`` and remember the location.
+
+    The panel location is stored per-server (guild-scoped), falling back to a
+    global default when ``guild_id`` is None. Each server therefore keeps its
+    own panel without overwriting the others.
+    """
+    gid = guild_id if guild_id is not None else getattr(getattr(channel, "guild", None), "id", None)
     msg = await channel.send(embed=build_verification_panel_embed(), view=VerificationChannelView())
-    await asyncio.to_thread(set_setting, "verification_panel_channel_id", str(channel.id))
-    await asyncio.to_thread(set_setting, "verification_panel_message_id", str(msg.id))
+    await asyncio.to_thread(set_guild_setting, gid, "verification_panel_channel_id", str(channel.id))
+    await asyncio.to_thread(set_guild_setting, gid, "verification_panel_message_id", str(msg.id))
 
 
 async def move_verification_panel(old_channel_id, new_channel_id):
     await bot.wait_until_ready()
-    # Delete the previous panel when the channel changes.
-    old_msg_id = str(get_setting("verification_panel_message_id", "") or "")
-    old_channel_id = str(old_channel_id or get_setting("verification_panel_channel_id", "") or "")
-    if old_msg_id.isdigit() and old_channel_id.isdigit():
+    channel = None
+    try:
+        channel = bot.get_channel(int(new_channel_id)) or await bot.fetch_channel(int(new_channel_id))
+    except Exception:
+        channel = None
+    gid = getattr(getattr(channel, "guild", None), "id", None)
+    # Delete the previous panel for this server when the channel changes.
+    old_msg_id = str(get_guild_setting(gid, "verification_panel_message_id", "") or "")
+    old_channel_id = str(old_channel_id or get_guild_setting(gid, "verification_panel_channel_id", "") or "")
+    if old_msg_id.isdigit() and old_channel_id.isdigit() and old_channel_id != str(new_channel_id):
         try:
             old_channel = bot.get_channel(int(old_channel_id)) or await bot.fetch_channel(int(old_channel_id))
             old_msg = await old_channel.fetch_message(int(old_msg_id))
@@ -1720,10 +1767,9 @@ async def move_verification_panel(old_channel_id, new_channel_id):
         except Exception as e:
             print(f"[Verification] Could not delete old panel message: {e}")
     try:
-        channel = bot.get_channel(int(new_channel_id)) or await bot.fetch_channel(int(new_channel_id))
         if channel:
-            await send_verification_panel(channel)
-            print(f"[Verification] Verification panel moved to channel {new_channel_id}.")
+            await send_verification_panel(channel, gid)
+            print(f"[Verification] Verification panel moved to channel {new_channel_id} (server {gid or 'global'}).")
     except Exception as e:
         print(f"[Verification] Could not create panel in {new_channel_id}: {e}")
 
@@ -3937,8 +3983,9 @@ async def on_member_join(member: discord.Member):
 @commands.check(is_admin)
 async def setup_verification(ctx):
     """Admin command: send the TikTok verification panel to this channel."""
-    old_channel_id = get_setting("verification_panel_channel_id", "") or get_setting("verification_channel_id", "") or ""
-    old_msg_id = get_setting("verification_panel_message_id", "") or ""
+    guild_id = getattr(ctx.guild, "id", None)
+    old_channel_id = get_guild_setting(guild_id, "verification_panel_channel_id", "") or get_guild_setting(guild_id, "verification_channel_id", "") or ""
+    old_msg_id = get_guild_setting(guild_id, "verification_panel_message_id", "") or ""
     if old_msg_id.isdigit() and old_channel_id.isdigit() and str(ctx.channel.id) != old_channel_id:
         try:
             old_channel = bot.get_channel(int(old_channel_id)) or await bot.fetch_channel(int(old_channel_id))
@@ -3946,8 +3993,8 @@ async def setup_verification(ctx):
             await old_msg.delete()
         except Exception:
             pass
-    await asyncio.to_thread(set_setting, "verification_channel_id", str(ctx.channel.id))
-    await send_verification_panel(ctx.channel)
+    await asyncio.to_thread(set_guild_setting, guild_id, "verification_channel_id", str(ctx.channel.id))
+    await send_verification_panel(ctx.channel, guild_id)
     try:
         await ctx.message.delete()
     except Exception:
@@ -3957,9 +4004,10 @@ async def setup_verification(ctx):
 @commands.check(is_admin)
 async def set_verified_role_cmd(ctx, role: discord.Role):
     """Admin command: set the role granted after successful verification."""
-    await asyncio.to_thread(set_setting, "verified_role_ids", json.dumps([role.id]))
-    await asyncio.to_thread(set_setting, "verified_role_id", str(role.id))
-    await ctx.send(f"✅ Verified role set to: **{role.name}** (`{role.id}`)")
+    guild_id = getattr(ctx.guild, "id", None)
+    await asyncio.to_thread(set_guild_setting, guild_id, "verified_role_ids", json.dumps([role.id]))
+    await asyncio.to_thread(set_guild_setting, guild_id, "verified_role_id", str(role.id))
+    await ctx.send(f"✅ Verified role set to: **{role.name}** (`{role.id}`) for this server.")
 
 async def _unclaim_discord_member(member: discord.Member):
     """Remove a member's TikTok link plus the roles that link justified.
@@ -4444,13 +4492,14 @@ async def _set_leaderboard_channel(interaction: discord.Interaction, period: str
         return
 
     channel = interaction.channel
-    old_channel_id = str(get_setting(cfg["channel_setting"], "") or "").strip()
+    guild_id = interaction.guild.id
+    old_channel_id = str(get_guild_setting(guild_id, cfg["channel_setting"], "") or "").strip()
     # Publish the new channel immediately (optimistic cache) so the refresh
     # below targets it without waiting for the Turso write to finish.
-    await _persist_bot_setting(cfg["channel_setting"], str(channel.id))
+    await _persist_guild_setting(guild_id, cfg["channel_setting"], str(channel.id))
 
     try:
-        await update_leaderboard_message(period, force=True)
+        await update_leaderboard_message(period, force=True, guild_id=guild_id)
     except discord.Forbidden:
         await interaction.followup.send(
             f"❌ I cannot post the {cfg['label'].lower()} leaderboard in {channel.mention}.\n"
@@ -4541,8 +4590,8 @@ async def slash_setup_verification(interaction: discord.Interaction):
     if not is_admin_member(interaction.user) or not interaction.guild or not interaction.channel:
         await interaction.followup.send("🛡️ This command is restricted to administrators in a server channel.", ephemeral=True)
         return
-    old_channel_id = get_setting("verification_panel_channel_id", "") or get_setting("verification_channel_id", "") or ""
-    old_msg_id = get_setting("verification_panel_message_id", "") or ""
+    old_channel_id = get_guild_setting(interaction.guild.id, "verification_panel_channel_id", "") or get_guild_setting(interaction.guild.id, "verification_channel_id", "") or ""
+    old_msg_id = get_guild_setting(interaction.guild.id, "verification_panel_message_id", "") or ""
     if old_msg_id.isdigit() and old_channel_id.isdigit() and str(interaction.channel.id) != old_channel_id:
         try:
             old_channel = bot.get_channel(int(old_channel_id)) or await bot.fetch_channel(int(old_channel_id))
@@ -4551,7 +4600,7 @@ async def slash_setup_verification(interaction: discord.Interaction):
         except Exception:
             pass
     try:
-        await send_verification_panel(interaction.channel)
+        await send_verification_panel(interaction.channel, interaction.guild.id)
     except discord.Forbidden as e:
         log.warning(
             "[Verification] Cannot post panel in #%s (%s): %s",
@@ -4576,7 +4625,7 @@ async def slash_setup_verification(interaction: discord.Interaction):
             ephemeral=True,
         )
         return
-    await asyncio.to_thread(set_setting, "verification_channel_id", str(interaction.channel.id))
+    await asyncio.to_thread(set_guild_setting, interaction.guild.id, "verification_channel_id", str(interaction.channel.id))
     await interaction.followup.send("✅ Verification panel sent to this channel.", ephemeral=True)
 
 
@@ -4587,9 +4636,10 @@ async def slash_set_verified_role(interaction: discord.Interaction, role: discor
     if not is_admin_member(interaction.user):
         await interaction.followup.send("🛡️ This command is restricted to administrators.", ephemeral=True)
         return
-    await asyncio.to_thread(set_setting, "verified_role_ids", json.dumps([role.id]))
-    await asyncio.to_thread(set_setting, "verified_role_id", str(role.id))
-    await interaction.followup.send(f"✅ Verified role set to: **{role.name}** (`{role.id}`)", ephemeral=True)
+    guild_id = getattr(interaction.guild, "id", None)
+    await asyncio.to_thread(set_guild_setting, guild_id, "verified_role_ids", json.dumps([role.id]))
+    await asyncio.to_thread(set_guild_setting, guild_id, "verified_role_id", str(role.id))
+    await interaction.followup.send(f"✅ Verified role set to: **{role.name}** (`{role.id}`) for this server.", ephemeral=True)
 
 
 verification_group = app_commands.Group(name="verification", description="Verification setup commands")
