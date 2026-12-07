@@ -1,6 +1,5 @@
 from flask import Blueprint, render_template_string, request, redirect, jsonify
 from urllib.parse import quote_plus
-import asyncio
 import os
 import threading
 import time
@@ -55,6 +54,7 @@ from verification import fetch_tiktok_display_name
 from observer import request_tiktok_reconnect
 from db import reset_live_state
 from styles import BASE_CSS, NAV_HTML, AUTO_REFRESH_JS
+from runtime import bot_gateway
 
 admin_bp = Blueprint('admin', __name__, url_prefix='/admin')
 
@@ -3111,26 +3111,8 @@ def view_analytics():
 
 
 def _get_bot_instance():
-    """Ambil instance bot Discord dari modul main (proses yang sama dengan Flask)."""
-    import sys
-
-    # Saat `python main.py`, modul bot terdaftar sebagai "__main__" (dengan alias
-    # "main" yang didaftarkan main.py). Cek sys.modules dulu supaya tidak
-    # meng-import ulang main.py dan membuat instance bot kedua yang tidak connect.
-    for module_name in ("main", "__main__"):
-        module = sys.modules.get(module_name)
-        candidate = getattr(module, "bot", None) if module is not None else None
-        if candidate is not None and hasattr(candidate, "is_ready"):
-            return candidate
-    # Fallback last: instance yang didaftarkan main.py ke runtime_status.
-    try:
-        from runtime_status import get_bot_instance
-        candidate = get_bot_instance()
-        if candidate is not None and hasattr(candidate, "is_ready"):
-            return candidate
-    except Exception:
-        pass
-    return None
+    """Return the running Discord bot through the runtime seam."""
+    return bot_gateway.get_bot()
 
 
 async def _fetch_member_from_guilds(bot, discord_id: int):
@@ -3180,17 +3162,14 @@ def check_discord_verification(discord_id, use_api: bool = True) -> dict:
             break
 
     if member is None and use_api:
-        loop = getattr(bot, "loop", None)
-        if loop and loop.is_running():
-            try:
-                future = asyncio.run_coroutine_threadsafe(
-                    _fetch_member_from_guilds(bot, discord_id_int), loop
-                )
-                member, guild = future.result(timeout=10)
-            except Exception as e:
-                info["error"] = f"Failed cek ke Discord: {e}"
-        else:
-            info["error"] = "Event loop bot tidak berjalan."
+        try:
+            member, guild = bot_gateway.submit(
+                _fetch_member_from_guilds(bot, discord_id_int),
+                timeout=10,
+                bot=bot,
+            )
+        except Exception as e:
+            info["error"] = f"Failed cek ke Discord: {e}"
 
     if member is None:
         # Tetap tampilkan nama Discord kalau user masih ada di cache bot.
@@ -3214,8 +3193,7 @@ def check_discord_verification(discord_id, use_api: bool = True) -> dict:
 
     roles = []
     try:
-        import main as bot_module
-        roles = bot_module.get_verified_roles(guild)
+        roles = bot_gateway.get_verified_roles(guild)
     except Exception as e:
         info["error"] = f"Failed membaca role verifikasi: {e}"
         return info
@@ -3231,33 +3209,32 @@ def check_discord_verification(discord_id, use_api: bool = True) -> dict:
     # mengatakan belum punya role, cek sekali lagi langsung ke Discord agar
     # status verifikasi tidak salah lapor.
     if info["has_role"] is False and use_api:
-        loop = getattr(bot, "loop", None)
-        if loop and loop.is_running():
-            try:
-                future = asyncio.run_coroutine_threadsafe(
-                    _fetch_member_from_guilds(bot, discord_id_int), loop
-                )
-                fresh_member, fresh_guild = future.result(timeout=10)
-                if fresh_member is not None and fresh_guild is not None:
-                    member, guild = fresh_member, fresh_guild
-                    info["discord_name"] = getattr(member, "display_name", None) or getattr(member, "name", "") or ""
-                    info["discord_handle"] = str(member)
-                    info["guild_name"] = getattr(guild, "name", "") or ""
+        try:
+            fresh_member, fresh_guild = bot_gateway.submit(
+                _fetch_member_from_guilds(bot, discord_id_int),
+                timeout=10,
+                bot=bot,
+            )
+            if fresh_member is not None and fresh_guild is not None:
+                member, guild = fresh_member, fresh_guild
+                info["discord_name"] = getattr(member, "display_name", None) or getattr(member, "name", "") or ""
+                info["discord_handle"] = str(member)
+                info["guild_name"] = getattr(guild, "name", "") or ""
+                fresh_roles = []
+                try:
+                    fresh_roles = bot_gateway.get_verified_roles(guild)
+                except Exception:
                     fresh_roles = []
-                    try:
-                        fresh_roles = bot_module.get_verified_roles(guild)
-                    except Exception:
-                        fresh_roles = []
-                    if fresh_roles:
-                        roles = fresh_roles
-                        info["role_name"] = ", ".join(
-                            getattr(r, "name", "") or str(r.id) for r in roles
-                        )
-                    info["has_role"] = any(role in member.roles for role in roles)
-            except Exception as e:
-                # Jangan gagalkan seluruh pengecekan hanya karena fetch ulang
-                # timeout; hasil cache tetap dipakai.
-                print(f"[Verification] Fresh member fetch failed for {discord_id_int}: {e}")
+                if fresh_roles:
+                    roles = fresh_roles
+                    info["role_name"] = ", ".join(
+                        getattr(r, "name", "") or str(r.id) for r in roles
+                    )
+                info["has_role"] = any(role in member.roles for role in roles)
+        except Exception as e:
+            # Jangan gagalkan seluruh pengecekan hanya karena fetch ulang
+            # timeout; hasil cache tetap dipakai.
+            print(f"[Verification] Fresh member fetch failed for {discord_id_int}: {e}")
     return info
 
 
@@ -3291,8 +3268,7 @@ async def _grant_role_async(bot, discord_id: int) -> dict:
     result["guild_name"] = getattr(guild, "name", "") or ""
 
     try:
-        import main as bot_module
-        roles = bot_module.get_verified_roles(guild)
+        roles = bot_gateway.get_verified_roles(guild)
     except Exception as e:
         result["error"] = f"Failed membaca role verifikasi: {e}"
         return result
@@ -3351,33 +3327,19 @@ def grant_verified_role(discord_id) -> dict:
         return {"status": "error", "error": "Invalid Discord ID."}
 
     bot = _get_bot_instance()
-    if bot is None or not getattr(bot, "is_ready", lambda: False)():
+    if not bot_gateway.is_ready(bot):
         return {"status": "error", "error": "Bot Discord belum siap/berjalan."}
 
-    loop = getattr(bot, "loop", None)
-    if loop is None or not loop.is_running():
-        return {"status": "error", "error": "Bot event loop is not running."}
-
     try:
-        future = asyncio.run_coroutine_threadsafe(_grant_role_async(bot, did_int), loop)
-        result = future.result(timeout=20)
+        result = bot_gateway.submit(
+            _grant_role_async(bot, did_int), timeout=20, bot=bot
+        )
         result["discord_id"] = did_str
         return result
     except TimeoutError:
         return {"status": "error", "error": "Discord did not respond within 20 seconds. Try again.", "discord_id": did_str}
     except Exception as e:
         return {"status": "error", "error": f"Failed to grant role: {e}", "discord_id": did_str}
-
-
-def _get_bot_module():
-    """Return the module that owns the running bot instance (main or __main__)."""
-    import sys
-
-    for module_name in ("main", "__main__"):
-        module = sys.modules.get(module_name)
-        if module is not None and getattr(module, "bot", None) is not None:
-            return module
-    return None
 
 
 def revoke_verification_roles(discord_id) -> dict:
@@ -3391,21 +3353,13 @@ def revoke_verification_roles(discord_id) -> dict:
         return {"ok": False, "detail": "Invalid Discord ID."}
 
     bot = _get_bot_instance()
-    if bot is None or not getattr(bot, "is_ready", lambda: False)():
+    if not bot_gateway.is_ready(bot):
         return {"ok": False, "detail": "Discord bot is not running."}
 
-    module = _get_bot_module()
-    revoke_coro = getattr(module, "revoke_verification_roles_for_discord_id", None) if module else None
-    if revoke_coro is None:
-        return {"ok": False, "detail": "Revoke helper is unavailable."}
-
-    loop = getattr(bot, "loop", None)
-    if loop is None or not loop.is_running():
-        return {"ok": False, "detail": "Bot event loop is not running."}
-
     try:
-        future = asyncio.run_coroutine_threadsafe(revoke_coro(did_int), loop)
-        ok, detail = future.result(timeout=20)
+        ok, detail = bot_gateway.revoke_verification_roles(
+            did_int, timeout=20, bot=bot
+        )
         return {"ok": bool(ok), "detail": detail}
     except TimeoutError:
         return {"ok": False, "detail": "Discord did not respond within 20 seconds."}
