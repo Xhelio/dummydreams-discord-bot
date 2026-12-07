@@ -1,7 +1,6 @@
-"""Database repositories package - facade over db.py.
+"""Database repositories package.
 
-This package provides a domain-organized interface to the database layer.
-All functions are implemented in ``db.py`` and re-exported here grouped by domain.
+Each module encapsulates a domain of database operations.
 """
 
 from db import (
