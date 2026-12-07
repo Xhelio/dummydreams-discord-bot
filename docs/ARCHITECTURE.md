@@ -153,3 +153,19 @@ A small, behavior-preserving seam was added before the extraction phases:
 Public Flask paths, endpoint names, auth/CSRF hooks, and the bot startup order
 are unchanged. New contract tests live in `tests/test_bot_gateway.py` and
 `tests/test_task_supervisor.py`.
+
+## Implemented: admin blueprint split (Phase 1)
+
+`routes/admin.py` is now the `routes/admin/` package:
+
+- `__init__.py` owns the `admin` blueprint, so endpoint names stay
+  `admin.<function>`.
+- `dashboard.py` — overview, hosts, viewers, monitor, activity, logs.
+- `analytics.py` — analytics caches, helpers, and the analytics page.
+- `verification.py` — verification admin and Discord role grant/revoke.
+- `operations.py` — build info, log download, database/live-state actions.
+- `timeline.py` — timeline page and data API.
+- `common.py` — the single import surface for the package.
+
+All 32 admin endpoints were compared before and after the split: no missing or
+extra endpoints. The full suite passes (404 tests) and Ruff is clean.

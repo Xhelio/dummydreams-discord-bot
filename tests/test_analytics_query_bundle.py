@@ -1,7 +1,7 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-import routes.admin as admin
+import routes.admin.analytics as admin
 
 
 def test_analytics_bundle_runs_independent_queries_concurrently(monkeypatch):

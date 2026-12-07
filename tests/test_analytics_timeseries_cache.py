@@ -1,7 +1,7 @@
 import sqlite3
 
 import db
-import routes.admin as admin
+import routes.admin.analytics as admin
 
 
 def _timeseries_db(tmp_path, monkeypatch):

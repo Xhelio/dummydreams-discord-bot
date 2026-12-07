@@ -2,7 +2,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import routes.admin as admin
+import routes.admin.analytics as admin
 
 
 def _reset_profile_cache():
