@@ -25,8 +25,6 @@ from db import (
     get_db_connection,
     get_daily_top_supporters,
     get_monthly_top_supporters,
-    save_gift_data,
-    save_daily_gift_data,
     get_setting,
     set_setting,
     queue_setting,
@@ -70,9 +68,9 @@ from db import (
     get_last_gift_for_tiktok,
     get_coin_period_totals,
 )
-from utils import get_schedule_info_async, load_summary_config
+from utils import get_schedule_info_async
 from server import keep_alive
-from observer import run_all_observers, get_current_live_hosts, is_any_host_live, probe_room_live, probe_priority_targets_once, _log_gift_timing
+from observer import run_all_observers, get_current_live_hosts, probe_room_live, probe_priority_targets_once, _log_gift_timing
 from timed_executor import call_with_timing
 from verification import async_verify_tiktok_bio
 from routes.settings import (
@@ -2003,7 +2001,7 @@ def build_verification_start(discord_user_id: int, tiktok_user: str, total_coins
             code = create_pending_verification(discord_user_id, tiktok_user, method='bio')
             embed = build_bio_verification_embed(tiktok_user, code)
             embed.description = (
-                f"⚪ **No host is live right now**, so please verify using your TikTok bio.\n\n"
+                "⚪ **No host is live right now**, so please verify using your TikTok bio.\n\n"
                 + embed.description
             )
             return embed, {
@@ -2550,7 +2548,7 @@ class LowActivityVerificationView(VerificationView):
                 return
             embed = build_bio_verification_embed(tiktok_user, code)
             embed.description = (
-                f"⚪ **No host is live right now.** Priority targets were checked once.\n\n"
+                "⚪ **No host is live right now.** Priority targets were checked once.\n\n"
                 + embed.description
             )
             embed.add_field(
