@@ -87,6 +87,13 @@ from live_announcement_refresh import (
     LIVE_ANNOUNCEMENT_REFRESH_INTERVAL_SECONDS,
     get_live_announcement_refresh_targets,
 )
+from runtime.bot_gateway import (
+    register_role_resolver,
+    register_revoke_handler,
+    submit,
+    submit_soon,
+)
+from runtime.tasks import supervisor as background_tasks
 
 DISCORD_TOKEN = os.environ.get('DISCORD_TOKEN')
 ANNOUNCEMENT_CHANNEL_ID = int(os.environ.get('ANNOUNCEMENT_CHANNEL_ID', "0"))
@@ -173,12 +180,10 @@ bot = commands.Bot(
 runtime_status.register_bot(bot)
 log = log_setup.get_logger("bot.main")
 
-# Saat main.py dijalankan sebagai script (Render: `python main.py`), modulnya
-# bernama "__main__". Daftarkan alias "main" supaya Flask (routes/admin.py)
-# mengakses instance bot yang SAMA, bukan meng-import ulang main.py dan
-# membuat bot kedua yang tidak pernah connect.
-if __name__ == "__main__":
-    sys.modules.setdefault("main", sys.modules[__name__])
+# Flask now reaches the bot through runtime.bot_gateway (which reads the
+# instance registered above), so the old sys.modules["main"] alias is no longer
+# needed. Keeping one registration point prevents a second bot instance from
+# being created by the web layer.
 
 
 def get_admin_role_ids(guild_id=None) -> list:
@@ -764,29 +769,19 @@ async def revoke_verification_roles_for_discord_id(discord_id) -> tuple:
 
 
 def revoke_verification_roles(discord_id) -> tuple:
-    """Existing event-loop-safe wrapper for Flask routes (runs on the bot loop)."""
+    """Event-loop-safe wrapper for Flask routes (runs on the bot loop)."""
     try:
-        loop = getattr(bot, "loop", None)
-    except Exception:
-        loop = None
-    if loop is None or not loop.is_running():
-        return False, "Bot event loop is not running."
-    try:
-        future = asyncio.run_coroutine_threadsafe(
-            revoke_verification_roles_for_discord_id(discord_id), loop
+        return submit(
+            revoke_verification_roles_for_discord_id(discord_id),
+            timeout=20,
         )
-        return future.result(timeout=20)
     except Exception as e:
         return False, f"Revoke failed: {e}"
 
 
 def handle_api_announcement(username: str, is_live: bool, host_name: str = None):
     try:
-        loop = bot.loop if bot.is_ready() else asyncio.get_event_loop()
-        asyncio.run_coroutine_threadsafe(
-            process_live_announcement(username, is_live, host_name),
-            loop
-        )
+        submit_soon(process_live_announcement(username, is_live, host_name))
     except Exception as e:
         print(f"[API Error] Failed to schedule announcement for @{username}: {e}")
 
@@ -1046,7 +1041,7 @@ async def reconcile_tier_roles(reason: str = "tier criteria updated") -> int:
 def schedule_tier_role_reconcile():
     """Flask route callback: run the bulk role sync on the Discord event loop."""
     try:
-        asyncio.run_coroutine_threadsafe(reconcile_tier_roles(), bot.loop)
+        submit_soon(reconcile_tier_roles())
     except Exception as e:
         print(f"[RoleTier] Could not schedule role reconcile: {e}")
 
@@ -1805,10 +1800,7 @@ async def move_verification_panel(old_channel_id, new_channel_id):
 
 def schedule_verification_panel_refresh(old_channel_id, new_channel_id):
     try:
-        asyncio.run_coroutine_threadsafe(
-            move_verification_panel(old_channel_id, new_channel_id),
-            bot.loop
-        )
+        submit_soon(move_verification_panel(old_channel_id, new_channel_id))
     except Exception as e:
         print(f"[Verification] Could not schedule panel move: {e}")
 
@@ -1869,7 +1861,7 @@ async def apply_bot_presence():
 
 def schedule_presence_refresh():
     try:
-        asyncio.run_coroutine_threadsafe(apply_bot_presence(), bot.loop)
+        submit_soon(apply_bot_presence())
     except Exception as e:
         print(f"[Discord] Could not schedule presence refresh: {e}")
 
@@ -3452,10 +3444,14 @@ async def on_ready():
             print(f"[Discord] Synced {len(synced)} slash command(s).")
         except Exception as e:
             print(f"[Discord] Slash command sync failed: {e}")
-        asyncio.create_task(reconcile_announcement_sessions())
-        asyncio.create_task(refresh_live_announcement_previews())
-        asyncio.create_task(leaderboard_loop())
-        asyncio.create_task(tier_reset_loop())
+        background_tasks.spawn(
+            "reconcile-announcements", reconcile_announcement_sessions
+        )
+        background_tasks.spawn(
+            "refresh-announcement-previews", refresh_live_announcement_previews
+        )
+        background_tasks.spawn("leaderboard-loop", leaderboard_loop, restart=True)
+        background_tasks.spawn("tier-reset-loop", tier_reset_loop, restart=True)
 
 
 @bot.event
@@ -4995,6 +4991,12 @@ async def main():
     set_verification_refresh_handler(schedule_verification_panel_refresh)
     set_presence_refresh_handler(schedule_presence_refresh)
     set_tier_refresh_handler(schedule_tier_role_reconcile)
+
+    # Expose bot-runtime helpers to Flask through one explicit seam. The web
+    # layer must not import main or look the bot up through sys.modules.
+    register_role_resolver(get_verified_roles)
+    register_revoke_handler(revoke_verification_roles_for_discord_id)
+
     keep_alive(handle_api_announcement)
 
     # Log a secret-free snapshot of the runtime configuration. This is the first
@@ -5005,14 +5007,16 @@ async def main():
         log.exception("[Startup] Could not log config snapshot: %s", e)
 
     # Deliver queued warnings/errors to the Discord error channel.
-    asyncio.create_task(log_setup.notify_loop(bot))
+    background_tasks.spawn(
+        "log-notify", lambda: log_setup.notify_loop(bot), restart=True
+    )
     # The module-level heartbeat may be old by the time startup finishes.
     # Reset it before starting the watchdog so it does not report a false
     # startup stall before the lag-monitor task has had its first tick.
     _LOOP_BEAT["at"] = time.monotonic()
-    asyncio.create_task(_loop_lag_monitor())
+    background_tasks.spawn("loop-lag-monitor", _loop_lag_monitor, restart=True)
     _start_loop_stack_watchdog()
-    asyncio.create_task(_keep_awake_loop())
+    background_tasks.spawn("keep-awake", _keep_awake_loop, restart=True)
     log.info(
         "[Startup] Error notifications -> channel %s (queue=%s).",
         log_setup.LOG_ERROR_CHANNEL_ID,
@@ -5025,15 +5029,23 @@ async def main():
     _register_persistent_views()
 
     # Start observers with announcement, role, and live chat verification callbacks
-    asyncio.create_task(run_all_observers(
-        announcement_callback=process_live_announcement,
-        role_callback=auto_assign_role,
-        comment_callback=handle_live_comment_verification
-    ))
+    background_tasks.spawn(
+        "live-observers",
+        lambda: run_all_observers(
+            announcement_callback=process_live_announcement,
+            role_callback=auto_assign_role,
+            comment_callback=handle_live_comment_verification,
+        ),
+        restart=True,
+    )
 
     try:
         await bot.start(DISCORD_TOKEN)
     finally:
+        try:
+            await background_tasks.shutdown()
+        except Exception:
+            log.exception("[Shutdown] Could not stop background tasks cleanly.")
         runtime_status.set_bot_offline()
 
 _DEFAULT_EXECUTOR = None

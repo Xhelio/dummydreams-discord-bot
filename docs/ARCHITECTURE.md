@@ -132,3 +132,24 @@ This is the highest-risk phase. Extract query groups behind a single transaction
 ## Explicitly deferred
 
 No runtime refactor is included in this change. The coverage gaps and shared mutable state make a large one-shot split more likely to create regressions than to improve maintainability.
+
+## Implemented: runtime seam (foundation for Phase 1+)
+
+A small, behavior-preserving seam was added before the extraction phases:
+
+- `runtime/bot_gateway.py` is now the only supported way for Flask routes to
+  reach the Discord runtime. `routes/admin.py` no longer imports `main` or
+  looks the bot up through `sys.modules`; it calls `get_bot`, `is_ready`,
+  `submit`, `submit_soon`, `get_verified_roles`, and
+  `revoke_verification_roles`.
+- `runtime/tasks.py` adds `TaskSupervisor`, which keeps strong references to
+  background tasks, logs failures, restarts long-running loops with
+  exponential backoff, and cancels everything on shutdown. `main.py` now uses
+  it for the notification loop, lag monitor, keep-awake loop, live observers,
+  leaderboard loop, and tier-reset loop.
+- `main.py` registers `get_verified_roles` and
+  `revoke_verification_roles_for_discord_id` with the gateway at startup.
+
+Public Flask paths, endpoint names, auth/CSRF hooks, and the bot startup order
+are unchanged. New contract tests live in `tests/test_bot_gateway.py` and
+`tests/test_task_supervisor.py`.
