@@ -5037,8 +5037,27 @@ async def main():
         restart=True,
     )
 
+    async def start_with_retry(token: str, max_retries: int = 5):
+        """Start bot with exponential backoff retry on 429 rate limit."""
+        for attempt in range(max_retries):
+            try:
+                await bot.start(token)
+                return
+            except discord.errors.HTTPException as e:
+                if e.status == 429:
+                    wait = min(2 ** attempt * 30, 300)  # 30s, 60s, 120s, 240s, 300s
+                    log.warning(
+                        "[Startup] Discord rate limited (429). "
+                        "Waiting %ds before retry %d/%d",
+                        wait, attempt + 1, max_retries
+                    )
+                    await asyncio.sleep(wait)
+                else:
+                    raise
+        raise RuntimeError(f"Failed to login after {max_retries} retries due to rate limiting")
+
     try:
-        await bot.start(DISCORD_TOKEN)
+        await start_with_retry(DISCORD_TOKEN)
     finally:
         try:
             await background_tasks.shutdown()
