@@ -124,8 +124,9 @@ def _log_gift_timing(username: str, stage: str, elapsed: float, context: str = "
 # intro-named fields in room info), so the fallback stays tied to the intro
 # source and never uses arbitrary chat / room titles.
 _LAST_INTRO_TEXT = {}
+_LAST_INTRO_TEXT_AT = {}
 _LAST_INTRO_ANALYZED = {}
-_INTRO_CACHE_TTL_SECONDS = 6 * 3600
+_INTRO_CACHE_TTL_SECONDS = 30 * 60
 
 
 def _extract_comment_username(event) -> str:
@@ -452,7 +453,7 @@ async def _trigger_announcement(announcement_callback, username: str, is_live: b
         print(f"[{username}] Error triggering announcement callback: {e}")
 
 
-async def probe_room_live(username: str):
+async def probe_room_live(username: str, session_id: int = None, current_host: str = None):
     """Best-effort TikTok live probe. Returns True/False/None.
 
     TikTok's room-ID API may temporarily return HTML/captcha instead of JSON.
@@ -497,6 +498,22 @@ async def probe_room_live(username: str):
 
             status = user.get("status")
             if status in (2, "2"):
+                # Extract host info from room info for cache invalidation
+                host_from_probe = None
+                for key in ("hostName", "host_name", "anchorName", "nickname", "displayName"):
+                    val = room.get(key) or user.get(key)
+                    if val and str(val).strip():
+                        host_from_probe = str(val).strip()
+                        break
+                
+                if host_from_probe:
+                    # If probe detects a different host than current, clear intro cache
+                    if current_host and current_host != "Host" and host_from_probe != current_host:
+                        print(f"[{username}] Probe detected host change: '{current_host}' -> '{host_from_probe}', clearing intro cache")
+                        clear_cached_live_intro(username, session_id)
+                        # Update current_host to the new host
+                        current_host = host_from_probe
+                
                 return True
             for key in ("roomId", "room_id", "roomIdStr", "id_str", "id"):
                 value = room.get(key) or root.get(key)
@@ -1034,7 +1051,7 @@ async def start_single_observer(tiktok_username: str, announcement_callback, rol
                 print(f"[{username_clean}] [HostDetect:live_intro_fallback] skipped ({reason}): websocket not connected.")
             return False
 
-        cached = _get_cached_live_intro_text(username_clean)
+        cached = _get_cached_live_intro_text(username_clean, current_session_id)
         if cached:
             if log_missing:
                 log_activity_event(
@@ -1143,7 +1160,7 @@ async def start_single_observer(tiktok_username: str, announcement_callback, rol
             probed_live = False
             # Live has ended: drop the intro text so the next live cannot reuse
             # this livestream's host via the cached fallback.
-            clear_cached_live_intro(username_clean)
+            clear_cached_live_intro(username_clean, current_session_id)
             unresolved_host = (current_host in (None, "", "Host", "-"))
             if unresolved_host:
                 print(f"[{username_clean}] Host debt: live ended with unresolved host (session {session_to_close}).")
@@ -1376,7 +1393,7 @@ async def start_single_observer(tiktok_username: str, announcement_callback, rol
                     return
                 if current_host and current_host != "Host":
                     return
-                cached = _get_cached_live_intro_text(username_clean)
+                cached = _get_cached_live_intro_text(username_clean, current_session_id)
                 if checks == 1 or checks % 4 == 0:
                     next_wait = waits[min(checks, len(waits) - 1)]
                     log_activity_event(
@@ -1439,7 +1456,7 @@ async def start_single_observer(tiktok_username: str, announcement_callback, rol
                         pass
                     # Use neutral placeholder until a real host is detected from LiveIntroEvent.
                     current_host = "Host"
-                    clear_cached_live_intro(username_clean)
+                    clear_cached_live_intro(username_clean, current_session_id)
                 elif _has_fresh_host_detection(current_host, host_detected_this_connection):
                     # LiveIntro may beat ConnectEvent during startup/reconnect.
                     # Its fresh result is authoritative; never restore an older host.
@@ -1470,7 +1487,7 @@ async def start_single_observer(tiktok_username: str, announcement_callback, rol
                     )
                     # New live session: a repeated LiveIntro text must be analysed
                     # again, otherwise host detection stays "Host" all live.
-                    clear_cached_live_intro(username_clean)
+                    clear_cached_live_intro(username_clean, current_session_id)
                 elif force_reconfirm_host and current_host not in (None, "", "Host", "-"):
                     try:
                         await asyncio.to_thread(update_live_session_host, current_session_id, current_host)
@@ -1665,7 +1682,7 @@ async def start_single_observer(tiktok_username: str, announcement_callback, rol
                         except Exception:
                             pass
                         return
-                    _cache_live_intro_text(username_clean, text)
+                    _cache_live_intro_text(username_clean, text, current_session_id)
                     await check_and_update_host_from_text(
                         text,
                         sender_username=username_clean,
@@ -2050,7 +2067,7 @@ async def start_single_observer(tiktok_username: str, announcement_callback, rol
         probe_result = None
         json_empty_cycle = _is_json_response_error(cycle_error)
         if not connected_this_cycle and not json_empty_cycle:
-            probe_result = await probe_room_live(username_clean)
+            probe_result = await probe_room_live(username_clean, current_session_id, current_host)
             runtime_status.update_observer_diag(
                 username_clean,
                 probe_live=probe_result,
