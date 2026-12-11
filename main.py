@@ -150,20 +150,64 @@ def _bind_interaction_context(interaction, command: str = None, custom_id: str =
 class _LoggingCommandTree(app_commands.CommandTree):
     """Command tree that records slash-command context for notifications."""
 
+    @staticmethod
+    async def _send_notice(interaction, message: str) -> None:
+        """Answer an interaction privately, logging instead of swallowing errors.
+
+        A failed notice used to leave the interaction unanswered, which Discord
+        shows as "The application did not respond" and hides the real cause.
+        """
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+        except discord.HTTPException as exc:
+            log.warning(
+                "[Slash] could not deliver notice guild=%s channel=%s: %s",
+                getattr(interaction, "guild_id", None),
+                getattr(interaction, "channel_id", None),
+                exc,
+            )
+
+    @staticmethod
+    def _invite_url(interaction) -> str:
+        app_id = getattr(interaction, "application_id", None) or bot.application_id
+        guild_id = getattr(interaction, "guild_id", None) or ""
+        return (
+            "https://discord.com/oauth2/authorize"
+            f"?client_id={app_id}&permissions=8"
+            "&scope=bot%20applications.commands"
+            f"&guild_id={guild_id}&disable_guild_select=true"
+        )
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         _bind_interaction_context(interaction)
-        if (
-            interaction.guild is not None
-            and not guild_commands_allowed(interaction.guild.id)
-        ):
-            try:
-                await interaction.response.send_message(
-                    "⛔ The bot is not active in this server. Commands are only accepted "
-                    "in the servers configured in Bot Settings → Server Whitelist.",
-                    ephemeral=True,
-                )
-            except discord.HTTPException:
-                pass
+        guild = interaction.guild if interaction.guild_id else None
+        # Discord keeps listing globally-synced commands in servers where the app
+        # is installed with the applications.commands scope but the bot user was
+        # never added (or was removed). Such guilds arrive as placeholders with
+        # ``unavailable`` set; the command can never run there, so explain the
+        # fix instead of silently failing.
+        if guild is not None and getattr(guild, "unavailable", False):
+            log.warning(
+                "[Slash] bot is not a member of guild=%s; asking for re-invite",
+                interaction.guild_id,
+            )
+            await self._send_notice(
+                interaction,
+                "⚠️ **The bot is not a member of this server.** Slash commands are "
+                "listed because the application is installed for commands only, so "
+                "they cannot run here. Add the bot to this server with the link "
+                f"below, then try again:\n{self._invite_url(interaction)}",
+            )
+            return False
+        if guild is not None and not guild_commands_allowed(guild.id):
+            await self._send_notice(
+                interaction,
+                "⛔ The bot is not active in this server. Commands are only accepted "
+                "in the servers configured in Bot Settings → Server Whitelist.",
+            )
             return False
         return True
 
