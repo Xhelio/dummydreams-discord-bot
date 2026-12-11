@@ -26,6 +26,7 @@ from db import (
     add_role_tier,
     update_role_tier,
     delete_role_tier,
+    get_role_tier,
     get_role_tiers,
     get_tier_settings,
     get_channel_display_name,
@@ -453,12 +454,12 @@ def view_settings():
 
         <div class="card">
             <h2>🏅 Reset Tier List</h2>
-            <p class="muted">Roles in this list are granted by coin amount and revoked by the scheduled reset. Edit Minimum Coins and press Save — Discord roles are synced immediately.</p>
+            <p class="muted">Roles in this list are granted by coin amount and revoked by the scheduled reset. Edit Role ID and/or Minimum Coins and press Save — Discord roles are synced immediately.</p>
             <form action="/admin/settings/tier/add" method="POST" class="form-grid tier-form">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="group_key" value="reset">
-                <input type="text" name="role_id" placeholder="Role ID" required inputmode="numeric">
-                <input type="number" name="min_coins" placeholder="Minimum coins" min="0" required>
+                <input type="text" name="role_id" value="" placeholder="Role ID" required autocomplete="off" inputmode="numeric">
+                <input type="number" name="min_coins" value="" placeholder="Minimum coins" min="0" required autocomplete="off">
                 <button type="submit">+ Add Reset Tier</button>
             </form>
             <div class="tier-list">
@@ -466,11 +467,14 @@ def view_settings():
                 <div class="tier-row">
                     <div class="tier-meta">
                         <strong class="tier-name">{{ t.tier_name }}</strong>
-                        <code class="tier-role">{{ t.role_id }}</code>
                     </div>
                     <div class="tier-actions">
                         <form action="/admin/settings/tier/update/{{ t.id }}" method="POST" class="tier-coins-form">
                             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <label class="tier-coins-field">
+                                <span>Role ID</span>
+                                <input type="text" name="role_id" value="{{ t.role_id }}" required autocomplete="off" inputmode="numeric">
+                            </label>
                             <label class="tier-coins-field">
                                 <span>Minimum coins</span>
                                 <input type="number" name="min_coins" value="{{ t.min_coins }}" min="0" required
@@ -492,12 +496,12 @@ def view_settings():
 
         <div class="card">
             <h2>♾️ All-the-Time Tier List</h2>
-            <p class="muted">These roles use the same coin rules but are never removed by a reset. Edit Minimum Coins and press Save — Discord roles are synced immediately.</p>
+            <p class="muted">These roles use the same coin rules but are never removed by a reset. Edit Role ID and/or Minimum Coins and press Save — Discord roles are synced immediately.</p>
             <form action="/admin/settings/tier/add" method="POST" class="form-grid tier-form">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="group_key" value="permanent">
-                <input type="text" name="role_id" placeholder="Role ID" required inputmode="numeric">
-                <input type="number" name="min_coins" placeholder="Minimum coins" min="0" required>
+                <input type="text" name="role_id" value="" placeholder="Role ID" required autocomplete="off" inputmode="numeric">
+                <input type="number" name="min_coins" value="" placeholder="Minimum coins" min="0" required autocomplete="off">
                 <button type="submit">+ Add All-the-Time Tier</button>
             </form>
             <div class="tier-list">
@@ -505,11 +509,14 @@ def view_settings():
                 <div class="tier-row">
                     <div class="tier-meta">
                         <strong class="tier-name">{{ t.tier_name }}</strong>
-                        <code class="tier-role">{{ t.role_id }}</code>
                     </div>
                     <div class="tier-actions">
                         <form action="/admin/settings/tier/update/{{ t.id }}" method="POST" class="tier-coins-form">
                             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <label class="tier-coins-field">
+                                <span>Role ID</span>
+                                <input type="text" name="role_id" value="{{ t.role_id }}" required autocomplete="off" inputmode="numeric">
+                            </label>
                             <label class="tier-coins-field">
                                 <span>Minimum coins</span>
                                 <input type="number" name="min_coins" value="{{ t.min_coins }}" min="0" required
@@ -889,7 +896,21 @@ def update_tier(tier_id):
         return redirect(
             "/admin/settings?msg=" + _url_q("Invalid minimum coins.") + "&msg_type=warning"
         )
-    update_role_tier(tier_id, min_coins=min_coins)
+    role_id = (request.form.get("role_id") or "").strip()
+    tier_changes = {"min_coins": min_coins}
+    if "role_id" in request.form and role_id.isdigit() and role_id != "0":
+        tier_changes["role_id"] = role_id
+    elif role_id:
+        # A posted but invalid role ID must not silently keep the old one.
+        return redirect(
+            "/admin/settings?msg=" + _url_q("Invalid role ID.")
+            + "&msg_type=warning"
+        )
+    if not update_role_tier(tier_id, **tier_changes):
+        return redirect(
+            "/admin/settings?msg=" + _url_q("Tier not found.")
+            + "&msg_type=warning"
+        )
     log_activity_event(
         "role_tier",
         f"Tier {tier_id} minimum coins changed to {min_coins}; reconciling Discord roles.",
@@ -903,7 +924,7 @@ def update_tier(tier_id):
         except Exception as e:
             print(f"[Settings] Tier role refresh failed: {e}")
     return redirect(
-        "/admin/settings?msg=" + _url_q("Tier coins updated; Discord roles are syncing.")
+        "/admin/settings?msg=" + _url_q("Tier updated; Discord roles are syncing.")
         + "&msg_type=success"
     )
 

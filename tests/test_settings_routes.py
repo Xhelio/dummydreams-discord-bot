@@ -225,7 +225,8 @@ def test_update_tier_saves_coins_and_triggers_reconcile(monkeypatch):
     events = []
     refreshed = []
     monkeypatch.setattr(
-        settings, "update_role_tier", lambda tier_id, **kwargs: updated.append((tier_id, kwargs))
+        settings, "update_role_tier",
+        lambda tier_id, **kwargs: updated.append((tier_id, kwargs)) or True,
     )
     monkeypatch.setattr(settings, "log_activity_event", lambda *args: events.append(args))
     monkeypatch.setattr(settings, "set_tier_refresh_handler", lambda handler: None)
@@ -246,7 +247,8 @@ def test_update_tier_saves_coins_and_triggers_reconcile(monkeypatch):
 def test_update_tier_clamps_negative_coins(monkeypatch):
     updated = []
     monkeypatch.setattr(
-        settings, "update_role_tier", lambda tier_id, **kwargs: updated.append((tier_id, kwargs))
+        settings, "update_role_tier",
+        lambda tier_id, **kwargs: updated.append((tier_id, kwargs)) or True,
     )
     monkeypatch.setattr(settings, "log_activity_event", lambda *args: None)
     monkeypatch.setattr(settings, "_tier_refresh_handler", None)
@@ -258,6 +260,73 @@ def test_update_tier_clamps_negative_coins(monkeypatch):
 
     assert response.status_code == 302
     assert updated == [(9, {"min_coins": 0})]
+
+
+def test_update_tier_edits_role_id_and_coins(monkeypatch):
+    updated = []
+    refreshed = []
+    monkeypatch.setattr(
+        settings, "update_role_tier",
+        lambda tier_id, **kwargs: updated.append((tier_id, kwargs)) or True,
+    )
+    monkeypatch.setattr(settings, "log_activity_event", lambda *args: None)
+    monkeypatch.setattr(settings, "_tier_refresh_handler", lambda: refreshed.append(True))
+
+    response = _client().post(
+        "/admin/settings/tier/update/7",
+        data={"role_id": "987654321098765432", "min_coins": "2500"},
+    )
+
+    assert response.status_code == 302
+    assert updated == [
+        (7, {"min_coins": 2500, "role_id": "987654321098765432"})
+    ]
+    assert refreshed == [True]
+    assert "Tier+updated" in response.headers["Location"]
+
+
+def test_update_tier_rejects_invalid_role_id_without_updating(monkeypatch):
+    updated = []
+    refreshed = []
+    monkeypatch.setattr(
+        settings, "update_role_tier",
+        lambda tier_id, **kwargs: updated.append((tier_id, kwargs)) or True,
+    )
+    monkeypatch.setattr(settings, "log_activity_event", lambda *args: None)
+    monkeypatch.setattr(settings, "_tier_refresh_handler", lambda: refreshed.append(True))
+
+    response = _client().post(
+        "/admin/settings/tier/update/7",
+        data={"role_id": "not-a-role", "min_coins": "2500"},
+    )
+
+    assert response.status_code == 302
+    assert updated == []
+    assert refreshed == []
+    assert "Invalid+role+ID" in response.headers["Location"]
+
+
+def test_update_tier_reports_missing_tier(monkeypatch):
+    updated = []
+    events = []
+    refreshed = []
+    monkeypatch.setattr(
+        settings, "update_role_tier",
+        lambda tier_id, **kwargs: updated.append((tier_id, kwargs)) or False,
+    )
+    monkeypatch.setattr(settings, "log_activity_event", lambda *args: events.append(args))
+    monkeypatch.setattr(settings, "_tier_refresh_handler", lambda: refreshed.append(True))
+
+    response = _client().post(
+        "/admin/settings/tier/update/404",
+        data={"role_id": "123", "min_coins": "100"},
+    )
+
+    assert response.status_code == 302
+    assert updated == [(404, {"min_coins": 100, "role_id": "123"})]
+    assert events == []
+    assert refreshed == []
+    assert "Tier+not+found" in response.headers["Location"]
 
 
 def test_update_tier_rejects_non_numeric_coins(monkeypatch):
