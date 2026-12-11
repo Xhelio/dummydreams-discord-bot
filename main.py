@@ -2735,17 +2735,55 @@ class BioVerificationView(VerificationView):
         self.low_activity = low_activity
 
     def _resolve_pending(self, discord_id):
+        """Return ``(tiktok_user, code, refreshed)`` for this bio message.
+
+        A stale message must never verify against a code the member cannot see.
+        Only an absent session gets a fresh code (``refreshed=True``); when a
+        different session is active the caller is told the message is outdated
+        instead of silently overwriting the newer request.
+        """
         pending = get_pending_verification(discord_id)
         tiktok_user = (pending or {}).get("tiktok_user") or self.tiktok_user
         if not tiktok_user:
-            return None, None
-        code = (pending or {}).get("code")
-        if not pending or pending.get("method") != "bio" or \
-                (pending.get("tiktok_user") or "").lower() != tiktok_user.lower():
-            code = create_pending_verification(discord_id, tiktok_user, method="bio")
+            return None, None, False
+        pending_user = (pending or {}).get("tiktok_user")
+        message_user = str(self.tiktok_user or "").lower()
+        # Compare with the account shown in *this* message, not with the pending
+        # row itself (that comparison is always true).
+        same_target = bool(pending_user) and (
+            not message_user or pending_user.lower() == message_user
+        )
+        pending_code = (pending or {}).get("code")
+        message_code = str(self.code or "").strip()
+        # A message that shows a different code than the active session must not
+        # verify with the hidden one: the member would see a failure for a code
+        # they were never given. Persistent views have no code and defer to the
+        # pending row.
+        same_code = not message_code or pending_code == message_code
+        if (
+            pending
+            and pending.get("method") == "bio"
+            and same_target
+            and same_code
+        ):
+            self.tiktok_user = tiktok_user
+            self.code = pending_code
+            return tiktok_user, pending_code, False
+        if pending:
+            # Another verification session is active (different account or
+            # method). Creating a code here would replace that session while
+            # this message keeps showing an old code.
+            return tiktok_user, None, False
+        existing = get_user_mapping(discord_id)
+        if existing and existing.lower() == str(tiktok_user).lower():
+            # Already verified with this account (e.g. an old message clicked
+            # again after a successful verification). Do not mint a new code.
+            self.tiktok_user = tiktok_user
+            return tiktok_user, None, False
+        code = create_pending_verification(discord_id, tiktok_user, method="bio")
         self.tiktok_user = tiktok_user
         self.code = code
-        return tiktok_user, code
+        return tiktok_user, code, True
 
     @discord.ui.button(
         label="Verify Bio",
@@ -2784,10 +2822,43 @@ class BioVerificationView(VerificationView):
                 embed=build_verification_timeout_embed("verification session"), view=self
             )
             return
-        tiktok_user, code = resolved
+        tiktok_user, code, refreshed = resolved
         if not tiktok_user:
             await interaction.edit_original_response(
                 content="⌛ Your verification session expired. Open the verification panel and start again.",
+                embed=None,
+                view=None
+            )
+            return
+        if refreshed:
+            # The previous code expired; show the new one instead of checking a
+            # code the member has never seen (that always failed with
+            # "text not found in bio").
+            embed = build_bio_verification_embed(tiktok_user, code)
+            embed.description = (
+                "♻️ **Your previous verification code expired**, so a new one was created.\n"
+                "Replace the text in your TikTok bio with the code below, then click "
+                "**🔍 Verify Bio** again.\n\n" + embed.description
+            )
+            await interaction.edit_original_response(embed=embed, view=self)
+            return
+        if not code:
+            existing = await asyncio.to_thread(get_user_mapping, interaction.user.id)
+            if existing and str(existing).lower() == str(tiktok_user).lower():
+                await interaction.edit_original_response(
+                    content=(
+                        f"✅ Your Discord account is already verified with TikTok "
+                        f"**@{existing}**. You do not need to verify again."
+                    ),
+                    embed=None,
+                    view=None,
+                )
+                return
+            await interaction.edit_original_response(
+                content=(
+                    "⚠️ This verification message is out of date. Please use the newest "
+                    "verification message, or start again from the verification panel."
+                ),
                 embed=None,
                 view=None
             )
@@ -2806,7 +2877,59 @@ class BioVerificationView(VerificationView):
         is_valid, current_bio = bio_result
 
         if is_valid:
-            await asyncio.to_thread(bind_user_mapping, interaction.user.id, tiktok_user)
+            # Re-check ownership: the button stays clickable, so another Discord
+            # account may have claimed this TikTok account since the flow
+            # started. Without this check the bot reported success while the
+            # binding silently failed on the UNIQUE(tiktok_user) constraint.
+            claimed, claimed_id = await asyncio.to_thread(
+                is_user_already_claimed, tiktok_user
+            )
+            if claimed and str(claimed_id) != str(interaction.user.id):
+                await interaction.edit_original_response(
+                    content=(
+                        f"❌ TikTok account **@{tiktok_user}** is already linked to another "
+                        "Discord account. One TikTok account can only be claimed by one "
+                        "Discord account. If this is yours, please contact an admin."
+                    ),
+                    embed=None,
+                    view=None,
+                )
+                await asyncio.to_thread(
+                    log_activity_event,
+                    "verification",
+                    f"[BIO] {interaction.user} (ID {interaction.user.id}) blocked: "
+                    f"@{tiktok_user} already claimed by Discord ID {claimed_id}.",
+                    tiktok_user,
+                )
+                return
+            existing = await asyncio.to_thread(get_user_mapping, interaction.user.id)
+            if existing and str(existing).lower() != tiktok_user.lower():
+                await interaction.edit_original_response(
+                    content=(
+                        f"ℹ️ Your Discord account is already verified with TikTok "
+                        f"**@{existing}**. You do not need to verify again."
+                    ),
+                    embed=None,
+                    view=None,
+                )
+                return
+            linked = await asyncio.to_thread(
+                bind_user_mapping, interaction.user.id, tiktok_user
+            )
+            if not linked:
+                await interaction.edit_original_response(
+                    embed=discord.Embed(
+                        title="❌ Could not link your account",
+                        description=(
+                            "The TikTok account could not be linked right now. It may have "
+                            "just been claimed by another account. Please try again, or ask "
+                            "an admin if it keeps happening."
+                        ),
+                        color=discord.Color.red(),
+                    ),
+                    view=self,
+                )
+                return
             await asyncio.to_thread(cancel_pending_verification, interaction.user.id)
             _drop_live_pending(tiktok_user)
             try:
@@ -2900,6 +3023,21 @@ class BioVerificationView(VerificationView):
         if not ok:
             await interaction.followup.send(
                 embed=build_verification_timeout_embed("bio verification code"),
+                ephemeral=True,
+            )
+            return
+        pending_user = (pending or {}).get("tiktok_user")
+        message_user = str(self.tiktok_user or "").lower()
+        pending_code = (pending or {}).get("code")
+        message_code = str(self.code or "").strip()
+        stale = bool(pending) and (
+            (pending_user and message_user and pending_user.lower() != message_user)
+            or (pending_code and message_code and pending_code != message_code)
+        )
+        if stale:
+            await interaction.followup.send(
+                "⚠️ This verification message is out of date. Please use the newest "
+                "verification message instead.",
                 ephemeral=True,
             )
             return

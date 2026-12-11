@@ -17,20 +17,61 @@ MOBILE_HEADERS = {
 }
 
 
+_USER_DETAIL_SCRIPT_RE = re.compile(
+    r'<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
+    re.S,
+)
+
+
+def _signature_from_rehydration(html: str) -> str | None:
+    """Read the profile signature from TikTok's structured page payload.
+
+    The page embeds the profile as JSON; matching ``"signature"`` with a regex
+    can pick an unrelated key (URL query strings contain ``x-signature=``), so
+    the structured payload is tried first.
+    """
+    m = _USER_DETAIL_SCRIPT_RE.search(html or "")
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(1))
+    except Exception:
+        return None
+    user = (
+        ((data.get("__DEFAULT_SCOPE__") or {}).get("webapp.user-detail") or {})
+        .get("userInfo", {})
+        .get("user", {})
+    )
+    if not isinstance(user, dict):
+        return None
+    # Only trust the profile object that actually belongs to this page.
+    if "uniqueId" not in user and "nickname" not in user:
+        return None
+    value = user.get("signature")
+    if not isinstance(value, str):
+        value = user.get("bioDescription")
+    return value if isinstance(value, str) else None
+
+
 def _extract_bio_from_html(html: str) -> str | None:
     """Extract the profile bio/signature from TikTok page markup."""
     if not html:
         return None
 
-    # Prefer structured JSON when present.
+    structured = _signature_from_rehydration(html)
+    if structured is not None:
+        return structured
+
+    # Fallback for pages without the structured payload. Scan every match and
+    # skip empty strings: an empty ``"signature":""`` before the real bio used
+    # to win and make every bio verification fail.
     for key in ("signature", "bioDescription"):
-        m = re.search(rf'"{key}"\s*:\s*"((?:\\.|[^"\\])*)"', html)
-        if m:
+        for m in re.finditer(rf'"{key}"\s*:\s*"((?:\\.|[^"\\])*)"', html):
             try:
                 value = json.loads('"' + m.group(1) + '"')
             except Exception:
                 value = m.group(1)
-            if value is not None:
+            if value:
                 return str(value)
     return None
 

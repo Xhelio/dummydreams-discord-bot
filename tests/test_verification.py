@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -78,6 +79,61 @@ def _mock_tiktoklive_fallback(monkeypatch, data=None, error=None):
 )
 def test_extract_bio_from_html(html, expected):
     assert verification._extract_bio_from_html(html) == expected
+
+
+def test_extract_bio_skips_empty_signature_before_real_bio():
+    """An empty ``"signature":""`` must not shadow the real bio.
+
+    Regression: the first regex match won, so any page whose payload contained
+    an empty signature (or a URL with ``x-signature=``) made every bio
+    verification fail with "text not found".
+    """
+    assert (
+        verification._extract_bio_from_html(
+            '{"signature":"","bioDescription":"real bio"}'
+        )
+        == "real bio"
+    )
+
+
+def test_extract_bio_prefers_structured_profile_payload():
+    payload = {
+        "__DEFAULT_SCOPE__": {
+            "webapp.user-detail": {
+                "userInfo": {"user": {"uniqueId": "creator", "signature": "structured bio"}}
+            }
+        }
+    }
+    html = (
+        '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+        + json.dumps(payload)
+        + "</script>"
+        '<div data-url="https://cdn.example/x.jpg?x-signature=wrong"></div>'
+    )
+
+    assert verification._extract_bio_from_html(html) == "structured bio"
+
+
+def test_extract_bio_uses_empty_structured_bio():
+    payload = {
+        "__DEFAULT_SCOPE__": {
+            "webapp.user-detail": {
+                "userInfo": {"user": {"uniqueId": "creator", "signature": ""}}
+            }
+        }
+    }
+    html = (
+        '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'
+        + json.dumps(payload)
+        + "</script>"
+    )
+
+    assert verification._extract_bio_from_html(html) == ""
+
+
+def test_extract_bio_ignores_unrelated_signature_in_urls():
+    html = 'https://cdn.example/a.jpg?x-signature=abc&t=1 "signature":"the real bio"'
+    assert verification._extract_bio_from_html(html) == "the real bio"
 
 
 def test_async_fetch_tiktok_bio_returns_scraped_bio(monkeypatch):
