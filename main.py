@@ -4342,6 +4342,13 @@ def build_help_embed(user) -> discord.Embed:
     return embed
 
 
+@bot.command(name="admin")
+@commands.check(is_admin)
+async def admin_command(ctx):
+    """Admin command: check registered admin roles."""
+    await ctx.send(_build_admin_roles_message())
+
+
 @bot.command(name="help", aliases=["commands"])
 async def help_command(ctx):
     """Show all available bot commands."""
@@ -4848,6 +4855,75 @@ async def slash_log(
         file=discord.File(payload, filename=filename),
         ephemeral=True,
     )
+
+
+def _build_admin_roles_message() -> str:
+    """Build the admin roles info message."""
+    # Collect global and per-guild admin role IDs
+    global_role_ids = get_admin_role_ids()
+    all_roles_by_guild = {}
+    unique_all_ids = set(global_role_ids)
+
+    for guild in bot.guilds:
+        guild_id = guild.id
+        guild_role_ids = get_admin_role_ids(guild_id)
+        if guild_role_ids:
+            all_roles_by_guild[guild_id] = {
+                "name": guild.name,
+                "role_ids": guild_role_ids,
+            }
+            unique_all_ids.update(guild_role_ids)
+
+    # Build the response
+    lines = ["🛡️ **Registered Admin Roles**\n"]
+
+    if not all_roles_by_guild and not global_role_ids:
+        lines.append("Tidak ada admin role yang terdaftar. Gunakan `/settings` di panel admin untuk mengatur.")
+        return "\n".join(lines)
+
+    if global_role_ids:
+        lines.append("**Global Admin Roles** (fallback untuk semua guild):")
+        for role_id in global_role_ids:
+            role_obj = None
+            # Try to find role in any guild
+            for g in bot.guilds:
+                r = g.get_role(role_id)
+                if r:
+                    role_obj = r
+                    guild_name = g.name
+                    break
+            if role_obj:
+                lines.append(f"• {role_obj.name} (ID: `{role_id}`) — *di guild {guild_name}*")
+            else:
+                lines.append(f"• ID: `{role_id}` — *role tidak ditemukan*")
+        lines.append("")
+
+    for guild_id, data in all_roles_by_guild.items():
+        lines.append(f"**{data['name']}** (ID: `{guild_id}`)")
+        for role_id in data['role_ids']:
+            guild_obj = bot.get_guild(guild_id)
+            role_obj = guild_obj.get_role(role_id) if guild_obj else None
+            if role_obj:
+                lines.append(f"• {role_obj.name} (ID: `{role_id}`)")
+            else:
+                lines.append(f"• ID: `{role_id}` — *role tidak ditemukan*")
+        lines.append("")
+
+    unique_count = len(unique_all_ids)
+    if unique_count > 0:
+        lines.append(f"\n📊 **Ringkasan**: {unique_count} role unik terdaftar sebagai admin.")
+
+    return "\n".join(lines)
+
+
+@bot.tree.command(name="admin", description="Admin: check registered admin roles")
+async def slash_admin(interaction: discord.Interaction):
+    """Show all registered admin roles across all guilds the bot is in."""
+    await interaction.response.defer(ephemeral=True)
+    if not is_admin_member(interaction.user):
+        await interaction.followup.send("🛡️ This command is restricted to administrators.", ephemeral=True)
+        return
+    await interaction.followup.send(_build_admin_roles_message(), ephemeral=True)
 
 
 def _log_startup_snapshot() -> None:
