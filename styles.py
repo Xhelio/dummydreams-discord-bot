@@ -133,10 +133,11 @@ tr.tt-hidden { display: none !important; }
 .tier-name { color: #e2e8f0; }
 .tier-role { color: #94a3b8; font-size: 0.76rem; overflow-wrap: anywhere; }
 .tier-actions { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
-.tier-coins-form { display: flex; align-items: flex-end; gap: 6px; margin: 0; }
+.tier-coins-form { display: flex; align-items: flex-end; gap: 6px; margin: 0; flex-wrap: wrap; }
 .tier-coins-field { display: flex; flex-direction: column; gap: 4px; }
 .tier-coins-field span { color: #94a3b8; font-size: 0.68rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
 .tier-coins-field input { width: 120px; }
+.tier-coins-field input[name="role_id"] { width: 190px; font-variant-numeric: tabular-nums; }
 .tier-delete-form { margin: 0; }
 textarea { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: #0b1220; color: white; font-size: 0.87rem; resize: vertical; font-family: inherit; }
 .toolbar { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom: 12px; }
@@ -164,10 +165,11 @@ textarea { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px soli
   h1 { font-size: 1.05rem; }
   h2 { font-size: 0.95rem; margin-bottom: 8px; }
   .tier-row { grid-template-columns: 1fr; align-items: stretch; }
-  .tier-actions { align-items: flex-end; }
+  .tier-actions { align-items: flex-end; flex-direction: column; }
   .tier-coins-form { flex: 1 1 auto; }
   .tier-coins-field { flex: 1 1 auto; min-width: 0; }
   .tier-coins-field input { width: 100%; }
+  .tier-coins-field input[name="role_id"] { width: 100%; }
   h3 { font-size: 0.88rem; }
   .header { margin-bottom: 12px; padding-bottom: 8px; gap: 8px; }
   .nav-bar-container { position: static; flex-direction: column; align-items: stretch; gap: 8px; margin-bottom: 12px; padding: 0; background: transparent; backdrop-filter: none; }

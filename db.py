@@ -5395,6 +5395,28 @@ def get_role_tiers(group_key: str = None) -> list:
         conn.close()
 
 
+def get_role_tier(tier_id: int):
+    """Return one tier row, or ``None`` when it does not exist."""
+    conn = get_db_connection()
+    try:
+        row = conn.execute("""
+            SELECT id, group_key, tier_name, role_id, min_coins, sort_order
+            FROM role_tiers WHERE id = ?
+        """, (int(tier_id),)).fetchone()
+        if not row:
+            return None
+        return {
+            "id": row[0],
+            "group_key": row[1],
+            "tier_name": row[2],
+            "role_id": str(row[3]),
+            "min_coins": int(row[4] or 0),
+            "sort_order": int(row[5] or 0),
+        }
+    finally:
+        conn.close()
+
+
 def add_role_tier(group_key: str, role_id: str, min_coins: int, tier_name: str = None):
     group_key = group_key if group_key in ("reset", "permanent") else "reset"
     conn = get_db_connection()
@@ -5412,8 +5434,11 @@ def add_role_tier(group_key: str, role_id: str, min_coins: int, tier_name: str =
         conn.close()
 
 
-def update_role_tier(tier_id: int, min_coins: int = None, role_id: str = None, tier_name: str = None):
-    """Update an existing tier's criteria without deleting/re-adding it."""
+def update_role_tier(tier_id: int, min_coins: int = None, role_id: str = None, tier_name: str = None) -> bool:
+    """Update an existing tier's criteria without deleting/re-adding it.
+
+    Returns ``True`` only when the tier row exists and was updated.
+    """
     fields = []
     params = []
     if min_coins is not None:
@@ -5426,15 +5451,16 @@ def update_role_tier(tier_id: int, min_coins: int = None, role_id: str = None, t
         fields.append("tier_name = ?")
         params.append(str(tier_name))
     if not fields:
-        return
+        return False
     params.append(int(tier_id))
     conn = get_db_connection()
     try:
-        conn.execute(
+        cursor = conn.execute(
             f"UPDATE role_tiers SET {', '.join(fields)} WHERE id = ?",
             params,
         )
         conn.commit()
+        return (getattr(cursor, "rowcount", 0) or 0) > 0
     finally:
         conn.close()
 

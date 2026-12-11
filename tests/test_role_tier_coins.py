@@ -53,7 +53,7 @@ def test_update_role_tier_changes_min_coins_in_place(tmp_path, monkeypatch):
     conn.close()
     monkeypatch.setattr(db, "get_db_connection", _connection_factory(path))
 
-    db.update_role_tier(1, min_coins=2500)
+    assert db.update_role_tier(1, min_coins=2500) is True
 
     conn = sqlite3.connect(path)
     try:
@@ -77,7 +77,7 @@ def test_update_role_tier_clamps_negative_and_can_change_role(tmp_path, monkeypa
     conn.close()
     monkeypatch.setattr(db, "get_db_connection", _connection_factory(path))
 
-    db.update_role_tier(1, min_coins=-50, role_id="999")
+    assert db.update_role_tier(1, min_coins=-50, role_id="999") is True
 
     conn = sqlite3.connect(path)
     try:
@@ -87,6 +87,24 @@ def test_update_role_tier_clamps_negative_and_can_change_role(tmp_path, monkeypa
     finally:
         conn.close()
     assert row == ("999", 0)
+
+
+def test_update_role_tier_reports_missing_tier(tmp_path, monkeypatch):
+    path = tmp_path / "tiers-missing.sqlite3"
+    _create_schema(path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO role_tiers (group_key, tier_name, role_id, min_coins) "
+        "VALUES ('reset', 'Tier 1', '123', 100)"
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(db, "get_db_connection", _connection_factory(path))
+
+    assert db.update_role_tier(999, min_coins=2500, role_id="999") is False
+    assert db.update_role_tier(1) is False
+    assert db.get_role_tier(1)["role_id"] == "123"
+    assert db.get_role_tier(999) is None
 
 
 def test_get_all_user_coin_totals_includes_zero_coin_members(tmp_path, monkeypatch):
