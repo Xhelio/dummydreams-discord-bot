@@ -2785,13 +2785,57 @@ class BioVerificationView(VerificationView):
         self.code = code
         return tiktok_user, code, True
 
+    async def _finish_bio_success(self, interaction, tiktok_user, code):
+        """Answer a matched bio immediately, then grant roles in the background.
+
+        The binding is already committed at this point, so a slow role grant
+        (member fetch, Discord rate limits, tier assignment) must never leave
+        the member staring at a spinner after the bio matched.
+        """
+        embed = discord.Embed(
+            title="🎉 Verification Successful!",
+            description=(
+                f"Congratulations {interaction.user.mention}!\n\n"
+                f"✅ TikTok account **@{tiktok_user}** has been linked to your Discord account.\n"
+                f"🔒 The account is locked and cannot be claimed by anyone else.\n"
+                f"🌟 Your verified role is being granted — it may take a moment to appear.\n\n"
+                f"*You can now remove `{code}` from your TikTok bio. Have fun!*"
+            ),
+            color=discord.Color.green()
+        )
+        await interaction.edit_original_response(embed=embed, view=None)
+
+        async def _grant():
+            _, total_coins, _ = await asyncio.to_thread(is_tiktok_user_in_db, tiktok_user)
+            await grant_verified_access_for_discord_id(
+                interaction.user.id, tiktok_user, total_coins
+            )
+
+        try:
+            await asyncio.wait_for(_grant(), timeout=max(10.0, get_verification_click_timeout()))
+        except Exception as e:
+            log.warning(
+                "[Verify] Background role grant after bio verify failed for %s: %s: %s",
+                interaction.user.id, type(e).__name__, e,
+            )
+            try:
+                await asyncio.to_thread(
+                    log_activity_event,
+                    "system",
+                    f"[Verify] Background role grant failed for {interaction.user.id} @{tiktok_user}: "
+                    f"{type(e).__name__}: {e}.",
+                    tiktok_user,
+                )
+            except Exception:
+                pass
+
+    @_guard_verification_click
     @discord.ui.button(
         label="Verify Bio",
         style=discord.ButtonStyle.success,
         emoji="🔍",
         custom_id="bio_verify_persistent"
     )
-    @_guard_verification_click
     async def check_bio(self, interaction: discord.Interaction, button: discord.ui.Button):
         _note_interaction_lag(interaction, "bio verify")
         _bind_interaction_context(interaction)
@@ -2938,35 +2982,13 @@ class BioVerificationView(VerificationView):
                 )
             except Exception as e:
                 print(f"[Verification] Failed to record bio method: {e}")
-            _, total_coins, _ = await asyncio.to_thread(is_tiktok_user_in_db, tiktok_user)
             await asyncio.to_thread(
                 log_activity_event,
                 "verification",
                 f"[BIO] {interaction.user} (ID {interaction.user.id}) verified @{tiktok_user} via TikTok bio.",
                 tiktok_user,
             )
-
-            # Grant verified/tier roles across all guilds (works in DM and in-server).
-            try:
-                _, role_info = await grant_verified_access_for_discord_id(
-                    interaction.user.id, tiktok_user, total_coins
-                )
-            except Exception as e:
-                print(f"[Verification] Auto-grant after bio verify failed for {interaction.user.id}: {e}")
-                role_info = f" ⚠️ Verification succeeded, but the role could not be granted automatically: {e}. Please contact an admin."
-
-            embed = discord.Embed(
-                title="🎉 Verification Successful!",
-                description=(
-                    f"Congratulations {interaction.user.mention}!\n\n"
-                    f"✅ TikTok account **@{tiktok_user}** has been linked to your Discord account.\n"
-                    f"🔒 The account is locked and cannot be claimed by anyone else.\n"
-                    f"🌟{role_info}\n\n"
-                    f"*You can now remove `{code}` from your TikTok bio. Have fun!*"
-                ),
-                color=discord.Color.green()
-            )
-            await interaction.edit_original_response(embed=embed, view=None)
+            await self._finish_bio_success(interaction, tiktok_user, code)
         else:
             await asyncio.to_thread(
                 log_activity_event,

@@ -251,7 +251,43 @@ def test_successful_bio_binds_and_grants_roles(monkeypatch):
     assert calls.grant == [(111, "creator", 5)]
     embed = interaction.edits[-1]["embed"]
     assert "Verification Successful" in embed.title
+    assert "being granted" in embed.description
     assert interaction.edits[-1]["view"] is None
+
+
+def test_success_message_is_sent_before_slow_role_grant(monkeypatch):
+    """A slow role grant must not leave the member stuck after the bio matched."""
+    _patch_flow(
+        monkeypatch,
+        pending=_active_pending(),
+        bio_result=(True, f"bio with {CODE}"),
+    )
+    monkeypatch.setattr(main, "get_verification_click_timeout", lambda: 0.3)
+    grant_started = {"value": False}
+
+    async def slow_grant(uid, tiktok_user, coins):
+        grant_started["value"] = True
+        await asyncio.sleep(10)
+        return True, "ok"
+
+    monkeypatch.setattr(main, "grant_verified_access_for_discord_id", slow_grant)
+
+    async def scenario():
+        view = main.BioVerificationView("creator", CODE)
+        interaction = FakeInteraction()
+        # The callback's outer guard uses the configured timeout, so the test
+        # must let the background grant finish (or be cancelled) within it.
+        await asyncio.wait_for(
+            view.check_bio.callback(interaction), timeout=12.0
+        )
+        return interaction
+
+    interaction = asyncio.run(scenario())
+
+    assert grant_started["value"] is True
+    assert interaction.edits, "success message must be sent despite the slow grant"
+    embed = interaction.edits[-1]["embed"]
+    assert "Verification Successful" in embed.title
 
 
 def test_bind_failure_is_reported_and_never_grants(monkeypatch):
