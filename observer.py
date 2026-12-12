@@ -284,7 +284,7 @@ def _collect_intro_texts_from_room_info(value, path: str = "", depth: int = 0, o
     return out
 
 
-def _cache_live_intro_text(username: str, text: str):
+def _cache_live_intro_text(username: str, text: str, session_id: str = None):
     username = (username or "").lower().lstrip("@")
     text = (text or "").strip()
     if not username or not text:
@@ -294,18 +294,14 @@ def _cache_live_intro_text(username: str, text: str):
     try:
         queue_setting(f"last_live_intro_{username}", text)
         queue_setting(f"last_live_intro_at_{username}", str(time.time()))
+        if session_id:
+            queue_setting(f"last_live_intro_session_{username}", str(session_id))
     except Exception as e:
         print(f"[{username}] Failed to persist last Live Intro text: {e}")
 
 
 def clear_cached_live_intro(username: str):
-    """Hapus cache teks Live Intro (memori + DB) untuk satu akun.
-
-    Teks intro dari live SEBELUMNYA tidak boleh dipakai sebagai fallback pada
-    live berikutnya. Tanpa ini, host lama (mis. ZIZE) terus terdeteksi walau
-    live sekarang dibuka host baru (mis. YOSA), karena websocket sering gagal
-    connect sehingga fallback cache dipakai.
-    """
+    """Hapus cache teks Live Intro (memori + DB) untuk satu akun."""
     username = (username or "").lower().lstrip("@")
     if not username:
         return
@@ -316,14 +312,25 @@ def clear_cached_live_intro(username: str):
         # berikutnya sudah melihat nilai kosong tanpa menunggu writer Turso.
         queue_setting(f"last_live_intro_{username}", "")
         queue_setting(f"last_live_intro_at_{username}", "0")
+        queue_setting(f"last_live_intro_session_{username}", "")
     except Exception as e:
         print(f"[{username}] Failed to clear cached Live Intro text: {e}")
 
 
-def _get_cached_live_intro_text(username: str) -> str:
+def _get_cached_live_intro_text(username: str, session_id: str = None) -> str:
     username = (username or "").lower().lstrip("@")
     if not username:
         return ""
+
+    if session_id:
+        try:
+            cached_session = get_setting(f"last_live_intro_session_{username}", "")
+            if cached_session and cached_session != str(session_id):
+                # Cache belongs to another live session.
+                return ""
+        except Exception:
+            pass
+
     text = _LAST_INTRO_TEXT.get(username, "")
     if not text:
         try:
@@ -1160,7 +1167,7 @@ async def start_single_observer(tiktok_username: str, announcement_callback, rol
             probed_live = False
             # Live has ended: drop the intro text so the next live cannot reuse
             # this livestream's host via the cached fallback.
-            clear_cached_live_intro(username_clean, current_session_id)
+            clear_cached_live_intro(username_clean)
             unresolved_host = (current_host in (None, "", "Host", "-"))
             if unresolved_host:
                 print(f"[{username_clean}] Host debt: live ended with unresolved host (session {session_to_close}).")
