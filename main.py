@@ -539,6 +539,16 @@ def _guard_verification_click(func):
             )
         except asyncio.TimeoutError:
             custom_id = str((getattr(interaction, "data", None) or {}).get("custom_id") or "-")
+            if getattr(interaction, "_verify_finalized", False):
+                # The account was verified and the final answer already shown;
+                # replacing it with "Timed Out" would contradict the database.
+                log.info(
+                    "[Verify] %s finished after its %.0fs budget; the final "
+                    "answer was already shown, so no timeout notice.",
+                    custom_id,
+                    limit,
+                )
+                return
             log.warning(
                 "[Verify] %s exceeded the %.0fs click budget; showing the timeout notice.",
                 custom_id,
@@ -2012,19 +2022,18 @@ def is_welcome_message(text: str) -> bool:
 
 def build_bio_verification_embed(tiktok_user: str, code: str) -> discord.Embed:
     """Embed with the exact bio text the user must save before verifying."""
+    u_clean = tiktok_user.lower().lstrip("@")
+    bio_link = f"https://www.tiktok.com/@{u_clean}"
     return discord.Embed(
         title="📝 Verify via TikTok Bio",
         description=(
             f"TikTok account: **@{tiktok_user}**\n\n"
-            f"🔑 **Set your TikTok bio to this verification text:**\n"
+            f"🔑 **Step 1: Set your TikTok bio to this exact text:**\n"
             f"```text\n{code}\n```\n"
-            f"Use the **📋 Copy Code** button below to copy the code easily.\n\n"
-            f"**Steps:**\n"
-            f"1. Open the TikTok app.\n"
-            f"2. Go to **Profile** -> **Edit profile** -> **Bio**.\n"
-            f"3. Paste the verification text above into your bio and save it.\n"
-            f"4. Click **[ 🔍 Verify Bio ]** below.\n\n"
-            f"⏱️ *The code expires in 15 minutes. You can remove it from your bio after verification.*"
+            f"**Step 2: Save your profile.**\n\n"
+            f"🔗 **[Open TikTok Profile]({bio_link})** (Edit Bio here)\n\n"
+            f"**Step 3: Click [ 🔍 Verify Bio ] below.**\n\n"
+            f"💡 *The bot will check your bio. If it doesn't detect it immediately, wait 10 seconds for TikTok to update and click verify again.*"
         ),
         color=discord.Color.gold()
     )
@@ -2068,7 +2077,8 @@ def build_verification_start(discord_user_id: int, tiktok_user: str, total_coins
             name="🔴 Option 1 — Live greeting",
             value=(
                 "Join an active live and post a welcome message such as `hello`, `hello host`, or `hiii` "
-                "from your TikTok account. The bot will detect your comment and verify you automatically."
+                "from your TikTok account. The bot will detect your comment and verify you automatically. "
+                "*(Requires an active live host)*"
             ),
             inline=False
         )
@@ -2408,6 +2418,13 @@ class VerificationMethodChoiceView(VerificationView):
         self.code = code
         self.total_coins = total_coins
 
+        # Update button status based on live hosts
+        live_hosts = get_current_live_hosts()
+        if not live_hosts:
+            self.via_live.label = "Live Greeting (No host live)"
+            self.via_live.disabled = True
+            self.via_live.style = discord.ButtonStyle.secondary
+
     async def _resolve(self, interaction: discord.Interaction):
         pending = await asyncio.to_thread(get_pending_verification, interaction.user.id)
         tiktok_user = (pending or {}).get("tiktok_user") or self.tiktok_user
@@ -2537,6 +2554,13 @@ class LowActivityVerificationView(VerificationView):
         super().__init__(timeout=None)
         self.tiktok_user = tiktok_user
         self.total_coins = total_coins
+
+        # Update button status based on live hosts
+        live_hosts = get_current_live_hosts()
+        if not live_hosts:
+            self.via_live_greeting.label = "Live Greeting (No host live)"
+            self.via_live_greeting.disabled = True
+            self.via_live_greeting.style = discord.ButtonStyle.secondary
 
     async def _resolve(self, interaction: discord.Interaction):
         pending = await asyncio.to_thread(get_pending_verification, interaction.user.id)
@@ -2805,29 +2829,47 @@ class BioVerificationView(VerificationView):
         )
         await interaction.edit_original_response(embed=embed, view=None)
 
-        async def _grant():
-            _, total_coins, _ = await asyncio.to_thread(is_tiktok_user_in_db, tiktok_user)
-            await grant_verified_access_for_discord_id(
-                interaction.user.id, tiktok_user, total_coins
-            )
-
+        # This message is final: the account is verified in the database. A
+        # late guard deadline must not replace it with a generic "timed out"
+        # notice.
         try:
-            await asyncio.wait_for(_grant(), timeout=max(10.0, get_verification_click_timeout()))
+            interaction._verify_finalized = True
+        except Exception:
+            pass
+
+        async def _grant():
+            try:
+                _, total_coins, _ = await asyncio.to_thread(is_tiktok_user_in_db, tiktok_user)
+                await grant_verified_access_for_discord_id(
+                    interaction.user.id, tiktok_user, total_coins
+                )
+            except Exception as e:
+                log.warning(
+                    "[Verify] Background role grant after bio verify failed for %s: %s: %s",
+                    interaction.user.id, type(e).__name__, e,
+                )
+                try:
+                    await asyncio.to_thread(
+                        log_activity_event,
+                        "system",
+                        f"[Verify] Background role grant failed for {interaction.user.id} @{tiktok_user}: "
+                        f"{type(e).__name__}: {e}.",
+                        tiktok_user,
+                    )
+                except Exception:
+                    pass
+
+        # Fire-and-forget: the grant must not run inside the click handler.
+        # While it was awaited here, a slow grant pushed the handler past the
+        # guard's deadline and the timeout notice replaced this success message
+        # even though the account was already verified in the database.
+        try:
+            submit_soon(_grant())
         except Exception as e:
             log.warning(
-                "[Verify] Background role grant after bio verify failed for %s: %s: %s",
-                interaction.user.id, type(e).__name__, e,
+                "[Verify] Could not schedule background role grant for %s: %s",
+                interaction.user.id, e,
             )
-            try:
-                await asyncio.to_thread(
-                    log_activity_event,
-                    "system",
-                    f"[Verify] Background role grant failed for {interaction.user.id} @{tiktok_user}: "
-                    f"{type(e).__name__}: {e}.",
-                    tiktok_user,
-                )
-            except Exception:
-                pass
 
     @_guard_verification_click
     @discord.ui.button(
