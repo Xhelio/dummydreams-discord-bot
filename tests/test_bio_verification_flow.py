@@ -8,6 +8,7 @@ Covers the failure modes that are invisible in production logs:
 * a claim/bind race must never report success.
 """
 import asyncio
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -128,6 +129,7 @@ def _patch_flow(
         return True, "✅ The verification role has been granted."
 
     monkeypatch.setattr(main, "grant_verified_access_for_discord_id", fake_grant)
+    monkeypatch.setattr(main, "submit_soon", lambda coro: asyncio.create_task(coro))
     return calls
 
 
@@ -137,10 +139,11 @@ def _run_click(monkeypatch, **kwargs):
     async def scenario():
         view = main.BioVerificationView("creator", CODE)
         interaction = FakeInteraction()
-        # ``discord.ui.button`` replaces the method with a Button item; the
-        # coroutine is exposed as ``Button.callback``.
         button = view.check_bio
         await button.callback(interaction)
+        # Yield multiple times to let background tasks scheduled via submit_soon run.
+        for _ in range(5):
+            await asyncio.sleep(0.01)
         return view, interaction
 
     view, interaction = asyncio.run(scenario())
@@ -272,22 +275,36 @@ def test_success_message_is_sent_before_slow_role_grant(monkeypatch):
 
     monkeypatch.setattr(main, "grant_verified_access_for_discord_id", slow_grant)
 
+    submitted = []
+
+    def fake_submit_soon(coro):
+        submitted.append(coro)
+        import asyncio as _aio
+        return _aio.get_running_loop().create_task(coro)
+
+    monkeypatch.setattr(main, "submit_soon", fake_submit_soon)
+    started = time.monotonic()
+
     async def scenario():
         view = main.BioVerificationView("creator", CODE)
         interaction = FakeInteraction()
-        # The callback's outer guard uses the configured timeout, so the test
-        # must let the background grant finish (or be cancelled) within it.
-        await asyncio.wait_for(
-            view.check_bio.callback(interaction), timeout=12.0
-        )
+        await view.check_bio.callback(interaction)
         return interaction
 
     interaction = asyncio.run(scenario())
+    elapsed = time.monotonic() - started
 
-    assert grant_started["value"] is True
+    # The handler must return promptly: the slow grant now runs in the
+    # background instead of blocking the click handler.
+    assert elapsed < 5.0, f"handler blocked for {elapsed:.1f}s on the grant"
+    assert submitted, "the role grant must be scheduled in the background"
     assert interaction.edits, "success message must be sent despite the slow grant"
     embed = interaction.edits[-1]["embed"]
     assert "Verification Successful" in embed.title
+    assert getattr(interaction, "_verify_finalized", False) is True, (
+        "the interaction must be marked finalized so the guard cannot "
+        "replace the success message with a timeout notice."
+    )
 
 
 def test_bind_failure_is_reported_and_never_grants(monkeypatch):

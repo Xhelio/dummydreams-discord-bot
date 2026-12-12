@@ -2,6 +2,7 @@ import asyncio
 import json
 import random
 import re
+import ssl
 import time
 
 import httpx
@@ -21,6 +22,31 @@ _USER_DETAIL_SCRIPT_RE = re.compile(
     r'<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
     re.S,
 )
+
+_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    """Return the process-wide TLS context, built exactly once."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        try:
+            _SSL_CONTEXT = ssl.create_default_context()
+        except Exception:  # pragma: no cover
+            _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+# Prime at import time: module imports happen on the main thread before any
+# event loop exists, so the one-time cost can never block the loop.
+_get_ssl_context()
+
+
+def _new_http_client() -> httpx.AsyncClient:
+    """An ``AsyncClient`` that reuses the shared TLS context."""
+    return httpx.AsyncClient(
+        timeout=12, follow_redirects=True, verify=_get_ssl_context()
+    )
 
 
 def _signature_from_rehydration(html: str) -> str | None:
@@ -88,7 +114,7 @@ async def async_fetch_tiktok_bio(username: str) -> str:
 
     # Method 1: scrape the public profile page with no-cache headers.
     try:
-        async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
+        async with _new_http_client() as client:
             resp = await client.get(
                 f"https://www.tiktok.com/@{u_clean}?{cache_bust}",
                 headers=MOBILE_HEADERS,
@@ -139,7 +165,7 @@ async def async_fetch_tiktok_display_name(username: str) -> str:
     cache_bust = f"_cb={int(time.time() * 1000)}_{random.randint(1000, 9999)}"
 
     try:
-        async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
+        async with _new_http_client() as client:
             resp = await client.get(
                 f"https://www.tiktok.com/@{u_clean}?{cache_bust}",
                 headers=MOBILE_HEADERS,
