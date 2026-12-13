@@ -300,19 +300,18 @@ def _cache_live_intro_text(username: str, text: str, session_id: str = None):
         print(f"[{username}] Failed to persist last Live Intro text: {e}")
 
 
-def clear_cached_live_intro(username: str):
-    """Hapus cache teks Live Intro (memori + DB) untuk satu akun."""
+def clear_cached_live_intro(username: str, session_id: str = None):
+    """Hapus cache teks Live Intro (memori + DB) untuk satu akun dan sesi."""
     username = (username or "").lower().lstrip("@")
     if not username:
         return
     _LAST_INTRO_TEXT.pop(username, None)
     _LAST_INTRO_ANALYZED.pop(username, None)
     try:
-        # queue_setting langsung memperbarui cache baca, jadi get_setting()
-        # berikutnya sudah melihat nilai kosong tanpa menunggu writer Turso.
         queue_setting(f"last_live_intro_{username}", "")
         queue_setting(f"last_live_intro_at_{username}", "0")
-        queue_setting(f"last_live_intro_session_{username}", "")
+        if session_id:
+            queue_setting(f"last_live_intro_session_{username}", "")
     except Exception as e:
         print(f"[{username}] Failed to clear cached Live Intro text: {e}")
 
