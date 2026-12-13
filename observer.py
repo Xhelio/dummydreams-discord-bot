@@ -1166,7 +1166,7 @@ async def start_single_observer(tiktok_username: str, announcement_callback, rol
             probed_live = False
             # Live has ended: drop the intro text so the next live cannot reuse
             # this livestream's host via the cached fallback.
-            clear_cached_live_intro(username_clean)
+            clear_cached_live_intro(username_clean, session_to_close)
             unresolved_host = (current_host in (None, "", "Host", "-"))
             if unresolved_host:
                 print(f"[{username_clean}] Host debt: live ended with unresolved host (session {session_to_close}).")
