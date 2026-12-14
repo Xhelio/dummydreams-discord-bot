@@ -10,7 +10,7 @@ def test_get_schedule_info_async_offloads_blocking_lookup(monkeypatch):
     worker_thread_ids = []
     loop_thread_id = threading.get_ident()
 
-    def blocking_lookup(username):
+    def blocking_lookup(username, fresh_only=False):
         worker_thread_ids.append(threading.get_ident())
         started.set()
         assert release.wait(timeout=2)
@@ -35,3 +35,37 @@ def test_get_schedule_info_async_offloads_blocking_lookup(monkeypatch):
         assert worker_thread_ids[0] != loop_thread_id
 
     asyncio.run(run_test())
+
+
+def test_get_schedule_info_forwards_fresh_only(monkeypatch):
+    calls = []
+
+    def fake_host_lookup(username, fresh_only=False):
+        calls.append((username, fresh_only))
+        return "Host" if fresh_only else "Biu"
+
+    monkeypatch.setattr(utils, "get_current_host_for_account", fake_host_lookup)
+    monkeypatch.setattr(utils, "get_channel_display_name", lambda username: "Jeremy Jean")
+
+    assert utils.get_schedule_info("@ClarissaDreams") == ("Biu", "Jeremy Jean")
+    assert utils.get_schedule_info("@ClarissaDreams", fresh_only=True) == (
+        "Host",
+        "Jeremy Jean",
+    )
+    assert calls == [("clarissadreams", False), ("clarissadreams", True)]
+
+
+def test_get_schedule_info_async_forwards_fresh_only(monkeypatch):
+    seen = {}
+
+    async def run_test():
+        def fake(username, fresh_only=True):
+            seen["fresh_only"] = fresh_only
+            seen["username"] = username
+            return "Host", "Jeremy Jean"
+
+        monkeypatch.setattr(utils, "get_schedule_info", fake)
+        return await utils.get_schedule_info_async("clarissadreams", fresh_only=True)
+
+    assert asyncio.run(run_test()) == ("Host", "Jeremy Jean")
+    assert seen["fresh_only"] is True

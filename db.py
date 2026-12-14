@@ -3607,6 +3607,11 @@ def _parse_wib_ts(value):
 
 # A live session that has not heartbeated for this long is treated as gone.
 LIVE_HOST_STALE_AFTER_SECONDS = 900
+# LiveIntroEvent can arrive a few seconds before the session row is created
+# (e.g. detection at 19:34:33, session start 19:34:36). Without this margin the
+# freshly detected host would be discarded as "from a previous live" and the
+# panel/announcement fallback would show "Host" for the whole stream.
+LIVE_HOST_PRE_START_GRACE_SECONDS = 120
 
 
 def host_belongs_to_current_live(tiktok_username: str) -> bool:
@@ -3634,7 +3639,10 @@ def host_belongs_to_current_live(tiktok_username: str) -> bool:
     if not row:
         return False
     started = _parse_wib_ts(row[0])
-    if not started or detected < started:
+    if not started:
+        return False
+    # A host detected slightly before the row existed still describes this live.
+    if (started - detected).total_seconds() > LIVE_HOST_PRE_START_GRACE_SECONDS:
         return False
     heartbeat = _parse_wib_ts(row[1]) or started
     now = datetime.now(pytz.timezone('Asia/Jakarta'))

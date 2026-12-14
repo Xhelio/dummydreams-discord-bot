@@ -1139,6 +1139,19 @@ async def _fetch_announcement_message(channel, message_id):
         print(f"[Discord] Could not fetch announcement message {message_id} (transient?): {e}")
         return None, False
 
+def resolve_live_announcement_host(host_name, sched_host, account_name):
+    """Choose the host label shown in a LIVE announcement.
+
+    An explicit host from a live event always wins. Otherwise use the host
+    detected for the **current** live only (``sched_host`` comes from a
+    ``fresh_only`` lookup), then the account name, then the neutral ``Host``
+    placeholder. A host stored for a previous live is never reused: that made a
+    new stream display the previous host until (or unless) its own LiveIntro
+    arrived.
+    """
+    return host_name or sched_host or account_name or "Host"
+
+
 async def process_live_announcement(username: str, is_live: bool, host_name: str = None):
     """Maintain one live announcement message per target account per channel.
 
@@ -1214,8 +1227,16 @@ async def process_live_announcement(username: str, is_live: bool, host_name: str
                 deduped_channels.append(cid)
             configured_channels = deduped_channels
 
-            sched_host, account_name = await get_schedule_info_async(user_key)
-            final_host_name = host_name or sched_host or account_name or "Host"
+            sched_host, account_name = await get_schedule_info_async(
+                user_key, fresh_only=True
+            )
+            # Resolve the host for the *current* live only. The previous live's
+            # host (persisted per account) must not be reused: a periodic refresh
+            # then rewrote a new announcement to the old host, which is what made
+            # announcements look stuck/unsynced until a real LiveIntro arrived.
+            final_host_name = resolve_live_announcement_host(
+                host_name, sched_host, account_name
+            )
             live_content = (
                 f"🔴 **{final_host_name} just live!**\n"
                 f"Currently streaming on **{account_name}** (@{user_key})\n\n"
