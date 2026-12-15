@@ -1139,6 +1139,84 @@ async def _fetch_announcement_message(channel, message_id):
         print(f"[Discord] Could not fetch announcement message {message_id} (transient?): {e}")
         return None, False
 
+
+_ANNOUNCEMENT_DUPLICATE_SWEEP_INTERVAL_SECONDS = 600
+_announcement_duplicate_sweep_at: dict = {}
+
+
+def _is_announcement_message_for(message, user_key: str) -> bool:
+    """True when a channel message is a LIVE announcement for ``user_key``.
+
+    Matching is deliberately narrow (bot author + account marker in the text or
+    the TikTok LIVE embed URL) so unrelated bot messages are never adopted or
+    deleted. This is what makes it safe to recover an announcement whose stored
+    message id was lost.
+    """
+    if not message:
+        return False
+    try:
+        bot_user = getattr(bot, "user", None)
+        author = getattr(message, "author", None)
+        if bot_user is None or author is None or author.id != bot_user.id:
+            return False
+    except Exception:
+        return False
+    if f"(@{user_key})" in (getattr(message, "content", None) or ""):
+        return True
+    for embed in getattr(message, "embeds", None) or []:
+        url = (getattr(embed, "url", None) or "").lower()
+        if f"/@{user_key}/live" in url:
+            return True
+    return False
+
+
+async def _find_existing_announcement_messages(channel, user_key: str, limit: int = 50):
+    """Return bot messages in ``channel`` that already announce ``user_key``.
+
+    Newest first. Used to adopt an existing announcement instead of posting a
+    duplicate when the stored message id was lost (transient delete failure,
+    restart, database reset, channel move).
+    """
+    matches = []
+    try:
+        async for candidate in channel.history(limit=limit):
+            if _is_announcement_message_for(candidate, user_key):
+                matches.append(candidate)
+    except Exception as e:
+        print(f"[Discord] Could not scan channel history for @{user_key} announcements: {e}")
+    return matches
+
+
+async def _sweep_duplicate_announcement_messages(channel, user_key: str, keep_message_id):
+    """Delete extra LIVE announcement messages for ``user_key`` in ``channel``.
+
+    Only one announcement per account/channel should ever be visible. Orphans
+    are left behind when a delete fails transiently, after a restart, or after
+    the announcement table is reset, so this sweep is the safety net. The
+    history scan is rate-limited per account/channel to keep refreshes cheap.
+    """
+    key = (user_key, str(getattr(channel, "id", "") or ""))
+    now = time.monotonic()
+    last = _announcement_duplicate_sweep_at.get(key)
+    if last is not None and now - last < _ANNOUNCEMENT_DUPLICATE_SWEEP_INTERVAL_SECONDS:
+        return
+    _announcement_duplicate_sweep_at[key] = now
+    for candidate in await _find_existing_announcement_messages(channel, user_key):
+        if str(candidate.id) == str(keep_message_id):
+            continue
+        try:
+            await candidate.delete()
+            print(
+                f"[Discord] Removed duplicate live announcement for @{user_key} "
+                f"in channel {key[1]} (Msg ID: {candidate.id})."
+            )
+        except Exception as e:
+            print(
+                f"[Discord] Failed to remove duplicate live announcement for "
+                f"@{user_key} in channel {key[1]}: {e}"
+            )
+
+
 def resolve_live_announcement_host(host_name, sched_host, account_name):
     """Choose the host label shown in a LIVE announcement.
 
@@ -1180,7 +1258,9 @@ async def process_live_announcement(username: str, is_live: bool, host_name: str
 
             # --- OFFLINE: remove all stored announcement messages ---
             if not is_live:
+                kept_sessions = 0
                 for session in sessions:
+                    removed = False
                     try:
                         channel = await _resolve_announcement_channel(session)
                         old_msg, missing = await _fetch_announcement_message(
@@ -1189,18 +1269,29 @@ async def process_live_announcement(username: str, is_live: bool, host_name: str
                         if old_msg:
                             try:
                                 await old_msg.delete()
+                                removed = True
                                 print(f"[Discord] Deleted live announcement for @{user_key} in channel {session.get('channel_id')}.")
+                            except discord.NotFound:
+                                removed = True
                             except Exception as e:
                                 print(f"[Discord] Failed to delete announcement message for @{user_key} in {session.get('channel_id')}: {e}")
                         elif missing:
+                            removed = True
                             print(f"[Discord] Announcement message already missing for @{user_key} in {session.get('channel_id')}; clearing session.")
                         else:
-                            print(f"[Discord] Could not verify announcement message for @{user_key} in {session.get('channel_id')} (transient fetch error); clearing session record but leaving message untouched to avoid duplicates.")
+                            # Keep the session row: the message still exists (we just
+                            # could not verify/delete it right now). Dropping the row
+                            # here would orphan the message and the next live would
+                            # post a second announcement next to it.
+                            kept_sessions += 1
+                            print(f"[Discord] Could not verify announcement message for @{user_key} in {session.get('channel_id')} (transient error); keeping session so the next live reuses it.")
                     except Exception as e:
                         print(f"[Discord] Error while cleaning announcement for @{user_key} in {session.get('channel_id')}: {e}")
-                    finally:
+                    if removed:
                         await asyncio.to_thread(delete_active_live_announcement, user_key, session.get("channel_id"))
-                if sessions:
+                if sessions and kept_sessions:
+                    print(f"[Discord] Kept {kept_sessions} announcement session(s) for @{user_key} to retry cleanup.")
+                elif sessions:
                     print(f"[Discord] Announcement sessions cleared for @{user_key}.")
                 else:
                     print(f"[Discord] No stored announcement sessions to clear for @{user_key}.")
@@ -1213,18 +1304,19 @@ async def process_live_announcement(username: str, is_live: bool, host_name: str
             if not configured_channels:
                 print("[Discord] Notification failed: no announcement channel configured.")
                 return
-            # Dedupe while preserving order to avoid duplicate sends on misconfig.
+            # Normalize to ints so the "channel no longer configured" check below
+            # compares like with like (stored rows keep channel ids as text).
             seen_channels = set()
             deduped_channels = []
             for cid in configured_channels:
                 try:
                     key = int(cid)
                 except (TypeError, ValueError):
-                    key = cid
+                    continue
                 if key in seen_channels:
                     continue
                 seen_channels.add(key)
-                deduped_channels.append(cid)
+                deduped_channels.append(key)
             configured_channels = deduped_channels
 
             sched_host, account_name = await get_schedule_info_async(
@@ -1278,6 +1370,9 @@ async def process_live_announcement(username: str, is_live: bool, host_name: str
                                 print(f"[Discord] Updated live announcement for @{user_key} in {channel_id}.")
                             except Exception as e:
                                 print(f"[Discord] Failed to edit announcement for @{user_key}: {e}")
+                        # Remove any older duplicate that survived a failed delete
+                        # so the channel keeps exactly one announcement.
+                        await _sweep_duplicate_announcement_messages(channel, user_key, old_msg.id)
                         # Session exists and message is valid: never send a duplicate.
                         continue
                     if not missing:
@@ -1285,6 +1380,35 @@ async def process_live_announcement(username: str, is_live: bool, host_name: str
                         print(f"[Discord] Skipping announcement send for @{user_key} in {channel_id}: existing message could not be verified (will retry next trigger).")
                         continue
                     print(f"[Discord] Stored announcement message missing for @{user_key} in {channel_id}; sending a replacement.")
+
+                # No usable stored session. Before posting a new message, adopt an
+                # announcement that already exists in the channel: a failed delete,
+                # a restart or a database reset can leave one behind, and posting
+                # another would show the same account twice.
+                existing_announcements = await _find_existing_announcement_messages(channel, user_key)
+                if existing_announcements:
+                    adopted = existing_announcements[0]
+                    try:
+                        adopted_embed = adopted.embeds[0].to_dict() if adopted.embeds else None
+                        if adopted.content != live_content or adopted_embed != live_embed.to_dict():
+                            await adopted.edit(content=live_content, embed=live_embed)
+                        await asyncio.to_thread(
+                            save_active_live_announcement, user_key, channel.id, adopted.id, final_host_name
+                        )
+                        print(f"[Discord] Adopted existing live announcement for @{user_key} in {channel.id} (Msg ID: {adopted.id}) instead of sending a duplicate.")
+                        for extra in existing_announcements[1:]:
+                            try:
+                                await extra.delete()
+                                print(f"[Discord] Removed duplicate live announcement for @{user_key} in {channel.id} (Msg ID: {extra.id}).")
+                            except Exception:
+                                pass
+                        _announcement_duplicate_sweep_at[(user_key, str(channel.id))] = time.monotonic()
+                        continue
+                    except Exception as e:
+                        # Editing/saving failed: do not post a second message, the
+                        # next trigger retries this adoption.
+                        print(f"[Discord] Could not adopt existing announcement for @{user_key} in {channel.id} (Msg ID: {adopted.id}): {e}; keeping it and retrying later.")
+                        continue
 
                 try:
                     new_msg = await channel.send(live_content, embed=live_embed)
