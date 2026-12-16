@@ -7,6 +7,7 @@ because the next trigger simply posted a second message.
 """
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import discord
@@ -51,12 +52,15 @@ class FakeMessage:
 
 
 class FakeChannel:
-    def __init__(self, channel_id=CHANNEL_ID, messages=None, fetch_error=None):
+    def __init__(
+        self, channel_id=CHANNEL_ID, messages=None, fetch_error=None, history_error=None
+    ):
         self.id = channel_id
         self.messages = list(messages or [])
         self.sent = []
         self.history_scans = 0
         self.fetch_error = fetch_error
+        self.history_error = history_error
 
     async def send(self, content, embed=None):
         message = FakeMessage(10_000 + len(self.sent), content, [embed] if embed else None)
@@ -75,6 +79,8 @@ class FakeChannel:
     def history(self, limit=50):
         async def _iterate():
             self.history_scans += 1
+            if self.history_error is not None:
+                raise self.history_error
             for message in self.messages[:limit]:
                 yield message
 
@@ -122,6 +128,7 @@ def _patch(monkeypatch, channel, sessions, *, per_channel=None):
 
     monkeypatch.setattr(main, "bot", FakeBot(channel))
     monkeypatch.setattr(main, "_announcement_duplicate_sweep_at", {})
+    monkeypatch.setattr(main, "_announcement_duplicate_sweep_pending", set())
     monkeypatch.setattr(main, "get_announcement_channel_ids", lambda: [str(channel.id)])
     monkeypatch.setattr(
         main, "get_active_live_announcements_for_account", lambda username: list(sessions)
@@ -261,3 +268,38 @@ def test_offline_clears_session_when_message_is_already_missing(monkeypatch):
     _run(is_live=False)
 
     assert deleted_rows == [(USER_KEY, str(CHANNEL_ID))]
+
+
+def test_skips_send_when_history_scan_fails(monkeypatch):
+    """A transient history error must not be treated as "no existing message".
+
+    Blindly sending in that case is what allows a second announcement next to an
+    orphan that the failed scan could not see.
+    """
+    channel = FakeChannel(history_error=RuntimeError("history temporarily unavailable"))
+    saved, _, _ = _patch(monkeypatch, channel, sessions=[], per_channel=None)
+
+    _run()
+
+    assert channel.sent == [], "must not send without verifying channel history"
+    assert saved == []
+    assert (USER_KEY, str(CHANNEL_ID)) in main._announcement_duplicate_sweep_pending
+
+
+def test_pending_sweep_bypasses_cooldown_after_send(monkeypatch):
+    """Right after a send the duplicate sweep runs on the next trigger, not 10m later."""
+    tracked = _announcement(222)
+    orphan = _announcement(111)
+    channel = FakeChannel(messages=[tracked, orphan])
+    session = {"channel_id": str(CHANNEL_ID), "message_id": "222", "host_name": "Yuca"}
+    _patch(monkeypatch, channel, sessions=[session], per_channel=session)
+    key = (USER_KEY, str(CHANNEL_ID))
+    # Pretend a sweep just completed within the cooldown window, with a send pending.
+    main._announcement_duplicate_sweep_at[key] = time.monotonic()
+    main._announcement_duplicate_sweep_pending.add(key)
+
+    _run()
+
+    assert orphan.deleted is True, "pending sweep must ignore the cooldown"
+    assert tracked.deleted is False
+    assert key not in main._announcement_duplicate_sweep_pending

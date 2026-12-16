@@ -1142,6 +1142,9 @@ async def _fetch_announcement_message(channel, message_id):
 
 _ANNOUNCEMENT_DUPLICATE_SWEEP_INTERVAL_SECONDS = 600
 _announcement_duplicate_sweep_at: dict = {}
+# Keys that must be re-scanned on the next trigger regardless of the cooldown
+# (e.g. right after sending a new announcement).
+_announcement_duplicate_sweep_pending: set = set()
 
 
 def _is_announcement_message_for(message, user_key: str) -> bool:
@@ -1170,6 +1173,29 @@ def _is_announcement_message_for(message, user_key: str) -> bool:
     return False
 
 
+async def _scan_existing_announcement_messages(channel, user_key: str, limit: int = 50):
+    """Scan ``channel`` history for existing bot announcements of ``user_key``.
+
+    Returns ``(matches, ok)`` with newest first. ``ok`` is False on a transient
+    history failure (rate limit, timeout, network); callers must not assume
+    "no existing announcement" in that case or they would post a duplicate.
+    A permanent Forbidden error (bot cannot read history) is treated as an
+    empty, successful scan so sending can still proceed in that setup.
+    """
+    matches = []
+    try:
+        async for candidate in channel.history(limit=limit):
+            if _is_announcement_message_for(candidate, user_key):
+                matches.append(candidate)
+    except discord.Forbidden as e:
+        print(f"[Discord] Cannot read channel history for @{user_key} announcements: {e}")
+        return matches, True
+    except Exception as e:
+        print(f"[Discord] Could not scan channel history for @{user_key} announcements: {e}")
+        return matches, False
+    return matches, True
+
+
 async def _find_existing_announcement_messages(channel, user_key: str, limit: int = 50):
     """Return bot messages in ``channel`` that already announce ``user_key``.
 
@@ -1177,31 +1203,36 @@ async def _find_existing_announcement_messages(channel, user_key: str, limit: in
     duplicate when the stored message id was lost (transient delete failure,
     restart, database reset, channel move).
     """
-    matches = []
-    try:
-        async for candidate in channel.history(limit=limit):
-            if _is_announcement_message_for(candidate, user_key):
-                matches.append(candidate)
-    except Exception as e:
-        print(f"[Discord] Could not scan channel history for @{user_key} announcements: {e}")
+    matches, _ = await _scan_existing_announcement_messages(channel, user_key, limit)
     return matches
 
 
-async def _sweep_duplicate_announcement_messages(channel, user_key: str, keep_message_id):
+async def _sweep_duplicate_announcement_messages(
+    channel, user_key: str, keep_message_id, force: bool = False
+):
     """Delete extra LIVE announcement messages for ``user_key`` in ``channel``.
 
     Only one announcement per account/channel should ever be visible. Orphans
     are left behind when a delete fails transiently, after a restart, or after
     the announcement table is reset, so this sweep is the safety net. The
-    history scan is rate-limited per account/channel to keep refreshes cheap.
+    history scan is rate-limited per account/channel to keep refreshes cheap,
+    except when a key is pending (right after a send/adoption) or ``force`` is
+    set. A failed history scan keeps the key pending for the next trigger.
     """
     key = (user_key, str(getattr(channel, "id", "") or ""))
     now = time.monotonic()
-    last = _announcement_duplicate_sweep_at.get(key)
-    if last is not None and now - last < _ANNOUNCEMENT_DUPLICATE_SWEEP_INTERVAL_SECONDS:
+    pending = key in _announcement_duplicate_sweep_pending
+    if not force and not pending:
+        last = _announcement_duplicate_sweep_at.get(key)
+        if last is not None and now - last < _ANNOUNCEMENT_DUPLICATE_SWEEP_INTERVAL_SECONDS:
+            return
+    candidates, ok = await _scan_existing_announcement_messages(channel, user_key)
+    if not ok:
+        _announcement_duplicate_sweep_pending.add(key)
         return
+    _announcement_duplicate_sweep_pending.discard(key)
     _announcement_duplicate_sweep_at[key] = now
-    for candidate in await _find_existing_announcement_messages(channel, user_key):
+    for candidate in candidates:
         if str(candidate.id) == str(keep_message_id):
             continue
         try:
@@ -1211,6 +1242,7 @@ async def _sweep_duplicate_announcement_messages(channel, user_key: str, keep_me
                 f"in channel {key[1]} (Msg ID: {candidate.id})."
             )
         except Exception as e:
+            _announcement_duplicate_sweep_pending.add(key)
             print(
                 f"[Discord] Failed to remove duplicate live announcement for "
                 f"@{user_key} in channel {key[1]}: {e}"
@@ -1385,7 +1417,14 @@ async def process_live_announcement(username: str, is_live: bool, host_name: str
                 # announcement that already exists in the channel: a failed delete,
                 # a restart or a database reset can leave one behind, and posting
                 # another would show the same account twice.
-                existing_announcements = await _find_existing_announcement_messages(channel, user_key)
+                existing_announcements, scan_ok = await _scan_existing_announcement_messages(channel, user_key)
+                if not scan_ok:
+                    # Never post a new announcement when we could not verify the
+                    # channel history: an orphan message may already be there and
+                    # sending now would duplicate it. Retry on the next trigger.
+                    _announcement_duplicate_sweep_pending.add((user_key, str(channel.id)))
+                    print(f"[Discord] Skipping announcement send for @{user_key} in {channel_id}: could not verify existing announcements (will retry).")
+                    continue
                 if existing_announcements:
                     adopted = existing_announcements[0]
                     try:
@@ -1402,6 +1441,7 @@ async def process_live_announcement(username: str, is_live: bool, host_name: str
                                 print(f"[Discord] Removed duplicate live announcement for @{user_key} in {channel.id} (Msg ID: {extra.id}).")
                             except Exception:
                                 pass
+                        _announcement_duplicate_sweep_pending.discard((user_key, str(channel.id)))
                         _announcement_duplicate_sweep_at[(user_key, str(channel.id))] = time.monotonic()
                         continue
                     except Exception as e:
@@ -1416,6 +1456,9 @@ async def process_live_announcement(username: str, is_live: bool, host_name: str
                     print(f"[Discord] Failed to send announcement for @{user_key} in {channel_id}: {e}")
                     continue
 
+                # Sweep again on the next trigger even though the cooldown may be
+                # active, in case an orphan slipped past the pre-send scan.
+                _announcement_duplicate_sweep_pending.add((user_key, str(channel.id)))
                 try:
                     saved = await asyncio.to_thread(
                         save_active_live_announcement, user_key, channel.id, new_msg.id, final_host_name
