@@ -201,6 +201,27 @@ def _verify_euler_webhook_signature(raw_body: bytes, signature_header: str, secr
         return False
 
 
+def _load_known_tiktok_usernames() -> set:
+    """TikTok usernames being tracked from config/config.json (lowercased, @ stripped).
+
+    An empty set means the config is unreadable -> validation is skipped (fail open),
+    because this webhook is the primary live signal.
+    """
+    try:
+        with open("config/config.json", "r") as f:
+            config_data = json.load(f)
+    except Exception:
+        logger.warning("Known-username validation skipped: config/config.json unreadable")
+        return set()
+    known = set()
+    for acc in config_data.get("accounts", []):
+        if isinstance(acc, dict):
+            name = str(acc.get("tiktok_username", "")).strip().lstrip("@").lower()
+            if name:
+                known.add(name)
+    return known
+
+
 def _extract_euler_username(payload):
     """Best-effort extraction of TikTok username/uniqueId from webhook payload."""
     if not isinstance(payload, dict):
@@ -591,6 +612,8 @@ def euler_live_webhook():
             "max_events": MAX_EULER_WEBHOOK_BATCH_SIZE,
         }), 413
 
+    known_usernames = _load_known_tiktok_usernames()
+
     results = []
     for ev in events:
         if not isinstance(ev, dict):
@@ -612,6 +635,9 @@ def euler_live_webhook():
         state = _infer_euler_live_state(candidate)
         if not username or state is None:
             results.append({"username": username or None, "handled": False, "reason": "unrecognized event"})
+            continue
+        if known_usernames and username not in known_usernames:
+            results.append({"username": username, "handled": False, "reason": "unknown account"})
             continue
         results.append(_handle_euler_live_event(username, bool(state), candidate))
 

@@ -214,6 +214,7 @@ def test_euler_webhook_processes_signed_offline_event(monkeypatch):
     monkeypatch.setattr(api, "update_observer_diag", lambda *args, **kwargs: None)
     monkeypatch.setattr(api, "log_activity_event", lambda *args: None)
     monkeypatch.setattr(api, "_trigger_announcement_async", lambda *args: True)
+    monkeypatch.setattr(api, "_load_known_tiktok_usernames", lambda: set())
 
     response = _client().post(
         "/api/webhooks/eulerstream",
@@ -232,6 +233,35 @@ def test_euler_webhook_processes_signed_offline_event(monkeypatch):
     assert ended[0][1]  # end time forwarded (event time or receive fallback)
     assert cleared == ["creator"]
 
+
+
+def test_euler_webhook_skips_unknown_account(monkeypatch):
+    secret = "webhook-secret"
+    monkeypatch.setenv("EULER_WEBHOOK_SECRET", secret)
+    monkeypatch.setattr(api, "_load_known_tiktok_usernames", lambda: {"knownuser"})
+    monkeypatch.setattr(
+        api, "_handle_euler_live_event",
+        lambda username, is_live, source_payload=None: {"ok": True, "username": username, "is_live": is_live},
+    )
+
+    def post(body: bytes):
+        signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+        return _client().post(
+            "/api/euler-webhook",
+            data=body,
+            content_type="application/json",
+            headers={"X-Webhook-Signature": signature},
+        )
+
+    known = post(b'{"username":"knownuser","is_live":true}')
+    assert known.status_code == 200
+    assert known.get_json()["results"][0]["ok"] is True
+
+    unknown = post(b'{"username":"attacker","is_live":true}')
+    assert unknown.status_code == 202
+    assert unknown.get_json()["results"][0] == {
+        "username": "attacker", "handled": False, "reason": "unknown account",
+    }
 
 
 def test_heartbeat_and_announcement_reject_malformed_json(monkeypatch):
