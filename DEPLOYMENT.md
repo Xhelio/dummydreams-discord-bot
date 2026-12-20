@@ -35,6 +35,7 @@ deployment.
 | `ANNOUNCEMENT_CHANNEL_ID` | official channel | test channel | optional | Fallback only; admin panel setting wins |
 | `VERIFIED_ROLE_ID` | official role | test role | optional | Fallback only; admin panel setting wins |
 | `API_SECRET_KEY` | random string | random string | optional | Protects `POST /api/announcement` |
+| `API_BOT_KEYS` | comma-separated keys | comma-separated keys | optional | Per-bot API keys for external bots, accepted alongside `API_SECRET_KEY` |
 | `SIGN_API_KEY` / `TIKTOK_SIGN_API_KEY` | provider key | provider key | optional | TikTokLive signing key |
 | `PORT` | set by host | set by host | no | Render/Replit inject it |
 | `DEBUG_MODE` | `0` | `1` | no | Adds `DEBUG <code>` to presence |

@@ -69,17 +69,27 @@ def health_check():
     }
     return jsonify(payload), 200
 
+def _bot_api_keys() -> list:
+    """Per-bot API keys from API_BOT_KEYS (comma separated), one per bot."""
+    raw = (os.environ.get("API_BOT_KEYS") or "").strip()
+    if not raw:
+        return []
+    return [key.strip() for key in raw.split(",") if key.strip()]
+
+
 def _api_key_valid(secret_key: str) -> bool:
-    expected_key = (os.environ.get("API_SECRET_KEY") or "").strip()
     supplied_key = (secret_key or "").strip()
-    if not expected_key or not supplied_key:
+    if not supplied_key:
         return False
-    return hmac.compare_digest(supplied_key, expected_key)
+    expected_key = (os.environ.get("API_SECRET_KEY") or "").strip()
+    if expected_key and hmac.compare_digest(supplied_key, expected_key):
+        return True
+    return any(hmac.compare_digest(supplied_key, key) for key in _bot_api_keys())
 
 
 def _api_auth_error():
     """Fail closed when API authentication is missing or not configured."""
-    if not (os.environ.get("API_SECRET_KEY") or "").strip():
+    if not ((os.environ.get("API_SECRET_KEY") or "").strip() or _bot_api_keys()):
         return jsonify({
             "status": "error",
             "message": "API authentication is not configured"

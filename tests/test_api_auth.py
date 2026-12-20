@@ -112,3 +112,41 @@ def test_heartbeat_normalizes_username_and_updates_live_state(monkeypatch):
     assert response.status_code == 200
     assert response.get_json()["status"] == "ok"
     assert touched == ["creator"]
+
+
+def test_api_key_accepts_bot_keys_from_api_bot_keys(monkeypatch):
+    monkeypatch.delenv("API_SECRET_KEY", raising=False)
+    monkeypatch.setenv("API_BOT_KEYS", "wordle-key, weblundry-key")
+
+    assert api._api_key_valid("wordle-key") is True
+    assert api._api_key_valid(" weblundry-key ") is True
+    assert api._api_key_valid("other-key") is False
+
+
+def test_api_key_accepts_main_secret_alongside_bot_keys(monkeypatch):
+    monkeypatch.setenv("API_SECRET_KEY", "configured-secret")
+    monkeypatch.setenv("API_BOT_KEYS", "wordle-key")
+
+    assert api._api_key_valid("configured-secret") is True
+    assert api._api_key_valid("wordle-key") is True
+
+
+def test_api_auth_error_requires_any_api_key_configured(monkeypatch):
+    monkeypatch.delenv("API_SECRET_KEY", raising=False)
+    monkeypatch.delenv("API_BOT_KEYS", raising=False)
+
+    with Flask(__name__).test_request_context("/api/config"):
+        response, status = api._api_auth_error()
+
+    assert status == 503
+    assert response.get_json()["message"] == "API authentication is not configured"
+
+
+def test_api_auth_error_allows_bot_key(monkeypatch):
+    monkeypatch.delenv("API_SECRET_KEY", raising=False)
+    monkeypatch.setenv("API_BOT_KEYS", "wordle-key")
+
+    with Flask(__name__).test_request_context(
+        "/api/config", headers={"X-API-KEY": "wordle-key"}
+    ):
+        assert api._api_auth_error() is None
