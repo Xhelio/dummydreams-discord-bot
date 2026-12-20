@@ -146,6 +146,7 @@ def test_euler_webhook_offline_forwards_event_time(monkeypatch):
     monkeypatch.setattr(api, "update_observer_diag", lambda *a, **k: None)
     monkeypatch.setattr(api, "log_activity_event", lambda *a, **k: None)
     monkeypatch.setattr(api, "_trigger_announcement_async", lambda *a, **k: True)
+    monkeypatch.setattr(api, "_load_known_tiktok_usernames", lambda: set())
 
     response = _client().post(
         "/api/webhooks/eulerstream",
