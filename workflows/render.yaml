@@ -1,0 +1,5 @@
+# Render Workflows blueprint - auto-deploy from this directory
+# Build and run commands for Python workflow
+buildCommand: pip install -r requirements.txt
+runCommand: python main.py
+runtime: python
