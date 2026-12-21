@@ -54,6 +54,8 @@ services:
         sync: false
       - key: API_SECRET_KEY
         sync: false
+      - key: API_BOT_KEYS
+        sync: false
       - key: SECRET_KEY
         sync: false
       - key: EULER_WEBHOOK_SECRET
@@ -98,6 +100,8 @@ services:
       - key: VERIFIED_ROLE_ID
         sync: false
       - key: API_SECRET_KEY
+        sync: false
+      - key: API_BOT_KEYS
         sync: false
       - key: SECRET_KEY
         sync: false
