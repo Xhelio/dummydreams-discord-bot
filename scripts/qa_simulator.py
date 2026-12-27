@@ -7,6 +7,7 @@ Run: python scripts/qa_simulator.py [--scenario all|gift|rollback]
 """
 
 import argparse
+import gc
 import json
 import os
 import sqlite3
@@ -152,6 +153,8 @@ def run_gift_simulation(*, force_failure: bool = False) -> dict:
                 )
 
         totals = _read_totals(path)
+        # Failed-transaction traceback cycle can still hold the closed sqlite3 handles; force GC so the temp DB file can be deleted on Windows.
+        gc.collect()
 
     if force_failure:
         passed = (
